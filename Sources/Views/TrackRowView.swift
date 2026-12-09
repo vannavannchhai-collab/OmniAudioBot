@@ -42,6 +42,12 @@ struct TrackRowView: View {
                             .foregroundColor(AppTheme.neonCyan)
                             .clipShape(Capsule())
 
+                        if player.isDownloaded(track) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.caption2)
+                                .foregroundColor(AppTheme.neonCyan)
+                        }
+
                         Text(track.artist)
                             .font(.caption)
                             .foregroundColor(AppTheme.textSecondary)
@@ -51,7 +57,11 @@ struct TrackRowView: View {
 
                 Spacer()
 
-                if isCurrent && player.isPlaying {
+                if player.downloadingIDs.contains(track.id) {
+                    ProgressView()
+                        .tint(AppTheme.neonCyan)
+                        .scaleEffect(0.8)
+                } else if isCurrent && player.isPlaying {
                     EqualizerBarsView(isAnimating: true)
                 } else {
                     Text(track.formattedDuration)
@@ -69,6 +79,24 @@ struct TrackRowView: View {
                         player.toggleFavorite(track)
                     } label: {
                         Label(player.isFavorite(track) ? "Remove Favorite" : "Favorite", systemImage: player.isFavorite(track) ? "heart.slash" : "heart")
+                    }
+                    if let localURL = player.localFileURL(for: track) {
+                        ShareLink(item: localURL) {
+                            Label("Save to Files / Share", systemImage: "square.and.arrow.up")
+                        }
+                        Button(role: .destructive) {
+                            player.deleteDownload(track)
+                        } label: {
+                            Label("Delete Download", systemImage: "trash")
+                        }
+                    } else if player.downloadingIDs.contains(track.id) {
+                        Text("កំពុងទាញយក...")
+                    } else {
+                        Button {
+                            player.downloadTrack(track)
+                        } label: {
+                            Label("Download Offline", systemImage: "arrow.down.circle")
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis")
