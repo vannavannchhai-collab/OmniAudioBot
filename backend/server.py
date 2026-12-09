@@ -104,7 +104,6 @@ def youtube_oembed_title(url: str):
 
 
 def pytubefix_fetch_video(url: str):
-    """Fallback using pytubefix pure-Python YouTube extractor."""
     try:
         from pytubefix import YouTube
         for client in ("IOS", "ANDROID", "WEB"):
@@ -288,8 +287,8 @@ def pick_best_audio_url(entry: dict):
     return entry.get("url")
 
 
-def ytdlp_extract(target: str, original_query: str, clients=None):
-    cookie_file = get_cookiefile()
+def ytdlp_extract(target: str, original_query: str, clients=None, use_cookies=True):
+    cookie_file = get_cookiefile() if use_cookies else None
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -298,6 +297,7 @@ def ytdlp_extract(target: str, original_query: str, clients=None):
         "noplaylist": True,
         "nocheckcertificate": True,
         "geo_bypass": True,
+        "remote_components": ["ejs:github"],
     }
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
@@ -361,7 +361,7 @@ def piped_search(query: str, limit: int = 6):
 
 def soundcloud_search(query: str, limit: int = 5):
     try:
-        return ytdlp_extract(f"scsearch{limit}:{query}", query)
+        return ytdlp_extract(f"scsearch{limit}:{query}", query, use_cookies=False)
     except Exception as exc:
         logging.warning("SoundCloud search failed: %s", exc)
         return []
@@ -379,19 +379,19 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8, public_bas
     tracks = []
     yt_err = None
 
-    client_attempts = [
-        ["web_safari", "tv_embedded", "mweb"],
-        ["android_vr", "android", "ios"],
-        None,
+    attempts = [
+        (["web_safari", "tv_embedded", "mweb"], True),
+        (None, True),
+        (["android_vr", "ios"], False),
     ]
-    for clients in client_attempts:
+    for clients, use_cookies in attempts:
         try:
-            tracks = ytdlp_extract(target, query, clients=clients)
+            tracks = ytdlp_extract(target, query, clients=clients, use_cookies=use_cookies)
             if tracks:
                 break
         except Exception as exc:
             yt_err = exc
-            logging.warning("yt-dlp attempt (%s) failed: %s", clients, exc)
+            logging.warning("yt-dlp attempt (%s, cookies=%s) failed: %s", clients, use_cookies, exc)
 
     if not tracks:
         if is_url:
@@ -433,10 +433,13 @@ def get_public_base():
 
 @app.route("/", methods=["GET"])
 def health():
+    raw_cookies = os.getenv("YOUTUBE_COOKIES", "").strip()
     return jsonify({
         "status": "ok",
         "service": "OmniAudio Bot Backend",
-        "cookies_loaded": bool(os.getenv("YOUTUBE_COOKIES", "").strip()),
+        "cookies_loaded": bool(raw_cookies),
+        "cookies_lines": len(raw_cookies.splitlines()) if raw_cookies else 0,
+        "deno_installed": bool(shutil.which("deno")),
         "node_installed": bool(shutil.which("node")),
         "ffmpeg_installed": bool(shutil.which("ffmpeg")),
         "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
@@ -446,20 +449,22 @@ def health():
 @app.route("/api/debug", methods=["GET"])
 def debug_resolve():
     q = (request.args.get("q") or "https://youtu.be/ViN56jSwtfU").strip()
+    raw_cookies = os.getenv("YOUTUBE_COOKIES", "").strip()
     report = {
         "query": q,
-        "cookies_loaded": bool(os.getenv("YOUTUBE_COOKIES", "").strip()),
-        "node_installed": bool(shutil.which("node")),
+        "cookies_loaded": bool(raw_cookies),
+        "cookies_lines": len(raw_cookies.splitlines()) if raw_cookies else 0,
+        "deno_installed": bool(shutil.which("deno")),
         "ffmpeg_installed": bool(shutil.which("ffmpeg")),
         "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
         "attempts": [],
     }
-    for clients in [["web_safari", "tv_embedded"], ["android_vr", "ios"], None]:
+    for clients, use_cookies in [(["web_safari", "tv_embedded"], True), (None, True), (["android_vr", "ios"], False)]:
         try:
-            res = ytdlp_extract(q, q, clients=clients)
-            report["attempts"].append({"clients": clients, "count": len(res), "titles": [t["title"] for t in res]})
+            res = ytdlp_extract(q, q, clients=clients, use_cookies=use_cookies)
+            report["attempts"].append({"clients": clients, "cookies": use_cookies, "count": len(res), "titles": [t["title"] for t in res]})
         except Exception as exc:
-            report["attempts"].append({"clients": clients, "error": str(exc)})
+            report["attempts"].append({"clients": clients, "cookies": use_cookies, "error": str(exc)})
     return jsonify(report)
 
 
@@ -572,7 +577,7 @@ def run_telegram_bot():
             )
 
         async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (yt-dlp + pytubefix + Proxy Range + SoundCloud)!")
+            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (Deno + EJS + pytubefix + Proxy Range)!")
 
         async def send_single_track(msg, query: str, platform: str = "all"):
             _, tracks = extract_tracks(query, platform=platform, limit=1)
