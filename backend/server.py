@@ -17,6 +17,7 @@ app = Flask(__name__)
 URL_REGEX = re.compile(r"^https?://", re.IGNORECASE)
 TRACK_CACHE = {}
 STREAM_URL_CACHE = {}
+HTTP_SESSION = requests.Session()
 
 PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks",
@@ -430,8 +431,8 @@ def resolve_raw_youtube_stream(video_id: str) -> str:
 
     yt_url = f"https://www.youtube.com/watch?v={video_id}"
     attempts = [
-        (["web_safari", "tv_embedded", "mweb"], True),
-        (None, True),
+        (["mweb"], True),
+        (["web_safari", "tv_embedded"], True),
         (["android_vr", "ios"], False),
     ]
     raw_url = None
@@ -457,7 +458,8 @@ def resolve_raw_youtube_stream(video_id: str) -> str:
 
 def prewarm_streams_bg(video_ids):
     def _worker():
-        for vid in video_ids:
+        time.sleep(2.0)
+        for vid in video_ids[:1]:
             if vid and vid not in STREAM_URL_CACHE:
                 try:
                     resolve_raw_youtube_stream(vid)
@@ -473,7 +475,7 @@ def stream_proxied_url(target_url: str, as_download: bool = False):
     if "Range" in request.headers:
         req_headers["Range"] = request.headers["Range"]
 
-    r = requests.get(target_url, headers=req_headers, stream=True, timeout=(15, 60))
+    r = HTTP_SESSION.get(target_url, headers=req_headers, stream=True, timeout=(15, 60))
     if r.status_code in (403, 410):
         r.close()
         return None
@@ -530,8 +532,8 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 12, offset: i
     yt_err = None
 
     attempts = [
-        (["web_safari", "tv_embedded", "mweb"], True),
-        (None, True),
+        (["mweb"], True),
+        (["web_safari", "tv_embedded"], True),
         (["android_vr", "ios"], False),
     ]
     for clients, use_cookies in attempts:
