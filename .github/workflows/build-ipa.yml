@@ -22,10 +22,21 @@ jobs:
         run: brew install xcodegen
 
       - name: Generate Xcode Project
-        run: xcodegen generate
+        run: |
+          SPEC_PATH=$(find . -maxdepth 3 -name "project.yml" | head -n 1)
+          if [ -z "$SPEC_PATH" ]; then
+            echo "Error: project.yml not found in repository!"
+            ls -la
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$SPEC_PATH")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
+          cd "$PROJECT_DIR"
+          xcodegen generate
 
       - name: Build Release App (Unsigned)
         run: |
+          cd "$PROJECT_DIR"
           xcodebuild \
             -project OmniAudio.xcodeproj \
             -scheme OmniAudio \
@@ -39,6 +50,7 @@ jobs:
 
       - name: Package Unsigned IPA
         run: |
+          cd "$PROJECT_DIR"
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/OmniAudio.app Payload/
           zip -r OmniAudio-unsigned.ipa Payload
@@ -48,5 +60,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: OmniAudio-unsigned-ipa
-          path: OmniAudio-unsigned.ipa
+          path: ${{ env.PROJECT_DIR }}/OmniAudio-unsigned.ipa
           retention-days: 30
