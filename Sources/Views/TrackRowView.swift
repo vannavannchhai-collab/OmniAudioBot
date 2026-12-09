@@ -10,8 +10,9 @@ struct TrackRowView: View {
     }
 
     var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 12) {
+        HStack(spacing: 12) {
+            Button(action: onTap) {
+                HStack(spacing: 12) {
                 AsyncImage(url: URL(string: track.thumbnailURL ?? "")) { phase in
                     switch phase {
                     case .success(let image):
@@ -57,19 +58,29 @@ struct TrackRowView: View {
 
                 Spacer()
 
-                if player.downloadingIDs.contains(track.id) {
-                    ProgressView()
-                        .tint(AppTheme.neonCyan)
-                        .scaleEffect(0.8)
-                } else if isCurrent && player.isPlaying {
-                    EqualizerBarsView(isAnimating: true)
-                } else {
-                    Text(track.formattedDuration)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundColor(AppTheme.textSecondary)
+                    if player.downloadingIDs.contains(track.id) {
+                        let pct = Int((player.downloadProgress[track.id] ?? 0) * 100)
+                        HStack(spacing: 4) {
+                            ProgressView()
+                                .tint(AppTheme.neonCyan)
+                                .scaleEffect(0.75)
+                            Text("\(pct)%")
+                                .font(.caption2.monospacedDigit().weight(.bold))
+                                .foregroundColor(AppTheme.neonCyan)
+                        }
+                    } else if isCurrent && player.isPlaying {
+                        EqualizerBarsView(isAnimating: true)
+                    } else {
+                        Text(track.formattedDuration)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(AppTheme.textSecondary)
+                    }
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-                Menu {
+            Menu {
                     Button {
                         player.addToQueue(track)
                     } label: {
@@ -90,7 +101,8 @@ struct TrackRowView: View {
                             Label("Delete Download", systemImage: "trash")
                         }
                     } else if player.downloadingIDs.contains(track.id) {
-                        Text("កំពុងទាញយក...")
+                        let pct = Int((player.downloadProgress[track.id] ?? 0) * 100)
+                        Text("កំពុងទាញយក \(pct)%...")
                     } else {
                         Button {
                             player.downloadTrack(track)
@@ -98,20 +110,19 @@ struct TrackRowView: View {
                             Label("Download Offline", systemImage: "arrow.down.circle")
                         }
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .foregroundColor(AppTheme.textSecondary)
-                        .padding(8)
-                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .foregroundColor(AppTheme.textSecondary)
+                    .padding(8)
+                    .contentShape(Rectangle())
             }
-            .padding(10)
-            .background(isCurrent ? AppTheme.bgCard : AppTheme.bgSecondary.opacity(0.8))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(isCurrent ? AppTheme.neonCyan.opacity(0.5) : Color.clear, lineWidth: 1)
-            )
         }
-        .buttonStyle(.plain)
+        .padding(10)
+        .background(isCurrent ? AppTheme.bgCard : AppTheme.bgSecondary.opacity(0.8))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(isCurrent ? AppTheme.neonCyan.opacity(0.5) : Color.clear, lineWidth: 1)
+        )
     }
 }
