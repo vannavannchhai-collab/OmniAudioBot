@@ -454,6 +454,18 @@ def resolve_raw_youtube_stream(video_id: str) -> str:
     return raw_url
 
 
+
+def prewarm_streams_bg(video_ids):
+    def _worker():
+        for vid in video_ids:
+            if vid and vid not in STREAM_URL_CACHE:
+                try:
+                    resolve_raw_youtube_stream(vid)
+                except Exception:
+                    pass
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def stream_proxied_url(target_url: str, as_download: bool = False):
     req_headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
@@ -477,7 +489,7 @@ def stream_proxied_url(target_url: str, as_download: bool = False):
             resp_headers[h] = r.headers[h]
 
     return Response(
-        r.iter_content(chunk_size=65536),
+        r.iter_content(chunk_size=65536 if as_download else 16384),
         status=r.status_code,
         headers=resp_headers,
     )
@@ -502,6 +514,8 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 12, offset: i
                     item["streamURL"] = stream_url
                     TRACK_CACHE[vid] = item
                     fast_tracks.append(item)
+                if offset == 0 and len(fast_tracks) > 1:
+                    prewarm_streams_bg([t["id"] for t in fast_tracks[1:4]])
                 return False, fast_tracks
         except Exception as flat_exc:
             logging.warning("Fast flat search failed, falling back: %s", flat_exc)
@@ -692,15 +706,23 @@ def remux_to_m4a_file(raw_url: str, video_id: str) -> str:
     out_path = os.path.join(tempfile.gettempdir(), f"omniaudio_{video_id}.m4a")
     if os.path.exists(out_path) and os.path.getsize(out_path) > 20000:
         return out_path
-    cmd = [
-        "ffmpeg", "-y",
-        "-user_agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
-        "-i", raw_url,
-        "-vn", "-c:a", "aac", "-b:a", "192k",
-        "-movflags", "+faststart",
-        out_path,
+    ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)"
+    # Try fast stream-copy first (near-instant for m4a/m3u8 AAC); fall back to AAC encode for webm/opus
+    copy_cmd = [
+        "ffmpeg", "-y", "-user_agent", ua, "-i", raw_url,
+        "-vn", "-c:a", "copy", "-movflags", "+faststart", out_path,
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    try:
+        subprocess.run(copy_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 20000:
+            return out_path
+    except Exception:
+        pass
+    encode_cmd = [
+        "ffmpeg", "-y", "-user_agent", ua, "-i", raw_url,
+        "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out_path,
+    ]
+    subprocess.run(encode_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
     return out_path
 
 
@@ -714,9 +736,7 @@ def stream_by_id(video_id):
         return jsonify({"error": "Could not resolve audio stream"}), 404
 
     if as_download:
-        low = raw_url.lower()
-        needs_ffmpeg = ("m3u8" in low) or (".webm" in low) or ("mime=audio%2fwebm" in low) or ("mime=audio/webm" in low)
-        if needs_ffmpeg and shutil.which("ffmpeg"):
+        if shutil.which("ffmpeg"):
             try:
                 m4a_path = remux_to_m4a_file(raw_url, video_id)
                 return send_file(m4a_path, mimetype="audio/mp4", as_attachment=True, download_name=f"{video_id}.m4a")
