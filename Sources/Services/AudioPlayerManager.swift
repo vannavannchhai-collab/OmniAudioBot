@@ -1,0 +1,406 @@
+import Foundation
+import AVFoundation
+import MediaPlayer
+import Combine
+
+@MainActor
+final class AudioPlayerManager: ObservableObject {
+    static let shared = AudioPlayerManager()
+
+    @Published var currentTrack: AudioTrack?
+    @Published var queue: [AudioTrack] = []
+    @Published var history: [AudioTrack] = []
+    @Published var favorites: [AudioTrack] = []
+
+    @Published var isPlaying: Bool = false
+    @Published var isBuffering: Bool = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var isShuffle: Bool = false
+    @Published var repeatMode: RepeatMode = .off
+    @Published var isAutoplayEnabled: Bool = UserDefaults.standard.object(forKey: "omniaudio_autoplay") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(isAutoplayEnabled, forKey: "omniaudio_autoplay")
+        }
+    }
+    @Published var playbackRate: Float = 1.0
+    @Published var sleepTimerRemaining: Int? = nil
+
+    enum RepeatMode: String, CaseIterable {
+        case off, all, one
+    }
+
+    private var player: AVPlayer?
+    private var timeObserver: Any?
+    private var statusObserver: NSKeyValueObservation?
+    private var endObserver: NSObjectProtocol?
+    private var sleepTimer: Timer?
+
+    private let historyKey = "omniaudio_history_v1"
+    private let favoritesKey = "omniaudio_favorites_v1"
+
+    private init() {
+        setupAudioSession()
+        setupRemoteCommands()
+        loadLocalData()
+    }
+
+    private func setupAudioSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetooth, .allowBluetoothA2DP])
+            try session.setActive(true)
+        } catch {
+            print("AudioSession error: \(error.localizedDescription)")
+        }
+    }
+
+    func play(track: AudioTrack, inList list: [AudioTrack]? = nil) {
+        if let list = list, !list.isEmpty {
+            self.queue = list
+        } else if !queue.contains(where: { $0.id == track.id }) {
+            queue.insert(track, at: 0)
+        }
+
+        currentTrack = track
+        addToHistory(track)
+        startStream(track: track)
+    }
+
+    func addToQueue(_ track: AudioTrack) {
+        if !queue.contains(where: { $0.id == track.id }) {
+            queue.append(track)
+        }
+        if currentTrack == nil {
+            play(track: track)
+        }
+    }
+
+    private func startStream(track: AudioTrack) {
+        cleanupPlayer()
+
+        guard let url = URL(string: track.streamURL) else { return }
+        isBuffering = true
+        currentTime = 0
+        duration = track.duration
+
+        let item = AVPlayerItem(url: url)
+        let newPlayer = AVPlayer(playerItem: item)
+        newPlayer.automaticallyWaitsToMinimizeStalling = true
+        self.player = newPlayer
+
+        statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.isBuffering = false
+                    let itemDur = item.duration.seconds
+                    if itemDur.isFinite && itemDur > 0 {
+                        self.duration = itemDur
+                    }
+                    newPlayer.play()
+                    newPlayer.rate = self.playbackRate
+                    self.isPlaying = true
+                    self.updateNowPlayingInfo()
+                case .failed:
+                    self.isBuffering = false
+                    self.isPlaying = false
+                default:
+                    break
+                }
+            }
+        }
+
+        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+        timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor in
+                guard let self else { return }
+                let sec = time.seconds
+                if sec.isFinite {
+                    self.currentTime = sec
+                    self.updateNowPlayingElapsedTime()
+                }
+            }
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleTrackEnded()
+            }
+        }
+    }
+
+    func togglePlayPause() {
+        guard let player else { return }
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+        } else {
+            player.play()
+            player.rate = playbackRate
+            isPlaying = true
+        }
+        updateNowPlayingElapsedTime()
+    }
+
+    func seek(to seconds: Double) {
+        guard let player else { return }
+        let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
+        player.seek(to: target) { [weak self] _ in
+            Task { @MainActor in
+                self?.currentTime = seconds
+                self?.updateNowPlayingElapsedTime()
+            }
+        }
+    }
+
+    func setRate(_ rate: Float) {
+        playbackRate = rate
+        if isPlaying {
+            player?.rate = rate
+        }
+        updateNowPlayingElapsedTime()
+    }
+
+    func nextTrack() {
+        guard !queue.isEmpty else {
+            if isAutoplayEnabled { fetchAndPlayRelated() }
+            return
+        }
+        if isShuffle {
+            if let random = queue.filter({ $0.id != currentTrack?.id }).randomElement() ?? queue.first {
+                play(track: random, inList: queue)
+            }
+            return
+        }
+        if let current = currentTrack, let idx = queue.firstIndex(where: { $0.id == current.id }) {
+            let nextIdx = idx + 1
+            if nextIdx < queue.count {
+                play(track: queue[nextIdx], inList: queue)
+            } else if repeatMode == .all {
+                play(track: queue[0], inList: queue)
+            } else if isAutoplayEnabled {
+                fetchAndPlayRelated()
+            }
+        } else if let first = queue.first {
+            play(track: first, inList: queue)
+        }
+    }
+
+    func previousTrack() {
+        if currentTime > 3.0 {
+            seek(to: 0)
+            return
+        }
+        guard !queue.isEmpty, let current = currentTrack,
+              let idx = queue.firstIndex(where: { $0.id == current.id }) else { return }
+        let prevIdx = idx - 1
+        if prevIdx >= 0 {
+            play(track: queue[prevIdx], inList: queue)
+        } else if repeatMode == .all, let last = queue.last {
+            play(track: last, inList: queue)
+        } else {
+            seek(to: 0)
+        }
+    }
+
+    private func handleTrackEnded() {
+        switch repeatMode {
+        case .one:
+            seek(to: 0)
+            player?.play()
+            player?.rate = playbackRate
+            isPlaying = true
+        case .all:
+            nextTrack()
+        case .off:
+            if let current = currentTrack, let idx = queue.firstIndex(where: { $0.id == current.id }), idx + 1 < queue.count {
+                nextTrack()
+            } else if isAutoplayEnabled {
+                fetchAndPlayRelated()
+            } else {
+                isPlaying = false
+                seek(to: 0)
+            }
+        }
+    }
+
+    private func fetchAndPlayRelated() {
+        guard let current = currentTrack else { return }
+        let baseURL = (UserDefaults.standard.string(forKey: "omniaudio_backend_url") ?? "https://your-render-app.onrender.com")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard var components = URLComponents(string: "\(baseURL)/api/related") else { return }
+        components.queryItems = [
+            URLQueryItem(name: "q", value: "\(current.title) \(current.artist)"),
+            URLQueryItem(name: "exclude_id", value: current.id)
+        ]
+        guard let url = components.url else { return }
+
+        isBuffering = true
+        Task {
+            do {
+                let (data, _) = try await URLSession.shared.data(from: url)
+                let decoded = try JSONDecoder().decode(ResolveResponse.self, from: data)
+                if let nextTrack = decoded.tracks?.first(where: { t in
+                    !self.history.prefix(10).contains(where: { $0.id == t.id })
+                }) ?? decoded.tracks?.first {
+                    self.queue.append(nextTrack)
+                    self.play(track: nextTrack, inList: self.queue)
+                } else {
+                    self.isBuffering = false
+                    self.isPlaying = false
+                }
+            } catch {
+                self.isBuffering = false
+                self.isPlaying = false
+            }
+        }
+    }
+
+    func toggleFavorite(_ track: AudioTrack) {
+        if let idx = favorites.firstIndex(where: { $0.id == track.id }) {
+            favorites.remove(at: idx)
+        } else {
+            favorites.insert(track, at: 0)
+        }
+        saveLocalData()
+    }
+
+    func isFavorite(_ track: AudioTrack) -> Bool {
+        favorites.contains(where: { $0.id == track.id })
+    }
+
+    func startSleepTimer(minutes: Int) {
+        sleepTimer?.invalidate()
+        if minutes <= 0 {
+            sleepTimerRemaining = nil
+            return
+        }
+        sleepTimerRemaining = minutes * 60
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let remaining = self.sleepTimerRemaining else { return }
+                if remaining <= 1 {
+                    self.sleepTimer?.invalidate()
+                    self.sleepTimerRemaining = nil
+                    if self.isPlaying {
+                        self.togglePlayPause()
+                    }
+                } else {
+                    self.sleepTimerRemaining = remaining - 1
+                }
+            }
+        }
+    }
+
+    private func addToHistory(_ track: AudioTrack) {
+        history.removeAll(where: { $0.id == track.id })
+        history.insert(track, at: 0)
+        if history.count > 50 {
+            history = Array(history.prefix(50))
+        }
+        saveLocalData()
+    }
+
+    private func saveLocalData() {
+        if let hData = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(hData, forKey: historyKey)
+        }
+        if let fData = try? JSONEncoder().encode(favorites) {
+            UserDefaults.standard.set(fData, forKey: favoritesKey)
+        }
+    }
+
+    private func loadLocalData() {
+        if let hData = UserDefaults.standard.data(forKey: historyKey),
+           let h = try? JSONDecoder().decode([AudioTrack].self, from: hData) {
+            history = h
+        }
+        if let fData = UserDefaults.standard.data(forKey: favoritesKey),
+           let f = try? JSONDecoder().decode([AudioTrack].self, from: fData) {
+            favorites = f
+        }
+    }
+
+    private func cleanupPlayer() {
+        if let obs = timeObserver {
+            player?.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        statusObserver?.invalidate()
+        statusObserver = nil
+        if let endObs = endObserver {
+            NotificationCenter.default.removeObserver(endObs)
+            endObserver = nil
+        }
+        player?.pause()
+        player = nil
+    }
+
+    private func setupRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.nextTrack() }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.previousTrack() }
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            if let posEvent = event as? MPChangePlaybackPositionCommandEvent {
+                Task { @MainActor in self?.seek(to: posEvent.positionTime) }
+                return .success
+            }
+            return .commandFailed
+        }
+    }
+
+    private func updateNowPlayingInfo() {
+        guard let track = currentTrack else { return }
+        let info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: track.platform,
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? playbackRate : 0.0
+        ]
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+
+        if let thumbStr = track.thumbnailURL, let url = URL(string: thumbStr) {
+            Task.detached {
+                if let (data, _) = try? await URLSession.shared.data(from: url),
+                   let image = UIImage(data: data) {
+                    let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+                    await MainActor.run {
+                        var updated = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? info
+                        updated[MPMediaItemPropertyArtwork] = artwork
+                        MPNowPlayingInfoCenter.default().nowPlayingInfo = updated
+                    }
+                }
+            }
+        }
+    }
+
+    private func updateNowPlayingElapsedTime() {
+        guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? playbackRate : 0.0
+        info[MPMediaItemPropertyPlaybackDuration] = duration
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
