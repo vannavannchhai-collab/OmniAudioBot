@@ -7,13 +7,14 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                AppTheme.bgPrimary.ignoresSafeArea()
+                AppBackgroundView()
 
                 VStack(spacing: 12) {
                     Picker("Section", selection: $segment) {
                         Text("Queue (\(player.queue.count))").tag(0)
-                        Text("Favorites (\(player.favorites.count))").tag(1)
+                        Text("Favs (\(player.favorites.count))").tag(1)
                         Text("History (\(player.history.count))").tag(2)
+                        Text("Saved (\(player.downloadedTracks.count))").tag(3)
                     }
                     .pickerStyle(.segmented)
                     .padding(.horizontal, 16)
@@ -22,7 +23,8 @@ struct LibraryView: View {
                         switch segment {
                         case 0: return player.queue
                         case 1: return player.favorites
-                        default: return player.history
+                        case 2: return player.history
+                        default: return player.downloadedTracks
                         }
                     }()
 
