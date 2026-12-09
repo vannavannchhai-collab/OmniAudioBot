@@ -3,7 +3,7 @@ import re
 import tempfile
 import threading
 import logging
-from urllib.parse import urlparse, parse_qs, quote_plus
+from urllib.parse import urlparse, parse_qs, quote_plus, quote
 from flask import Flask, request, jsonify, Response
 import yt_dlp
 import requests
@@ -40,6 +40,15 @@ def get_cookiefile():
     with open(cookie_path, "w", encoding="utf-8") as f:
         f.write(cleaned)
     return cookie_path
+
+
+def wrap_proxy_if_needed(stream_url: str, public_base: str = "") -> str:
+    if not stream_url or not public_base:
+        return stream_url
+    low = stream_url.lower()
+    if any(k in low for k in ["googlevideo.com", "tiktokcdn", "fbcdn.net", "cdninstagram"]):
+        return f"{public_base.rstrip('/')}/api/proxy?url={quote(stream_url, safe='')}"
+    return stream_url
 
 
 def detect_platform(url_or_extractor: str) -> str:
@@ -81,7 +90,6 @@ def clean_search_title(title: str) -> str:
 
 
 def youtube_oembed_title(url: str):
-    """Fetch video title/author without triggering YouTube bot check."""
     try:
         r = requests.get(
             f"https://www.youtube.com/oembed?url={quote_plus(url)}&format=json",
@@ -98,7 +106,6 @@ def youtube_oembed_title(url: str):
 
 
 def innertube_fetch_video(video_id: str):
-    """Direct YouTube InnerTube IOS client fallback."""
     try:
         endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
         payload = {
@@ -223,7 +230,7 @@ def invidious_fetch_video(video_id: str):
 
 def pick_best_audio_url(entry: dict):
     formats = entry.get("formats") or []
-    # 1. Audio-only m4a/mp4 (best for iOS AVPlayer)
+    # 1. Audio-only m4a/mp4
     m4a_audio = [
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none")
@@ -232,7 +239,7 @@ def pick_best_audio_url(entry: dict):
     ]
     if m4a_audio:
         return m4a_audio[-1]["url"]
-    # 2. Any audio-only format
+    # 2. Any audio-only
     any_audio = [
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none")
@@ -240,17 +247,25 @@ def pick_best_audio_url(entry: dict):
     ]
     if any_audio:
         return any_audio[-1]["url"]
-    # 3. Any format with audio (e.g. mp4 muxed stream, playable by AVPlayer)
+    # 3. Any muxed / HLS format with audio (playable by iOS AVPlayer)
     muxed = [
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none")
     ]
     if muxed:
         return muxed[-1]["url"]
+    # 4. Fallback to any non-storyboard format URL
+    non_sb = [
+        f for f in formats
+        if f.get("url") and "storyboard" not in (f.get("format_id") or "").lower()
+        and f.get("ext") != "mhtml"
+    ]
+    if non_sb:
+        return non_sb[-1]["url"]
     return entry.get("url")
 
 
-def ytdlp_extract(target: str, original_query: str):
+def ytdlp_extract(target: str, original_query: str, clients=None):
     cookie_file = get_cookiefile()
     ydl_opts = {
         "quiet": True,
@@ -264,12 +279,8 @@ def ytdlp_extract(target: str, original_query: str):
     }
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
-    else:
-        ydl_opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["android", "ios", "tv_embedded", "web"],
-            }
-        }
+    if clients:
+        ydl_opts["extractor_args"] = {"youtube": {"player_client": clients}}
 
     tracks = []
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -334,7 +345,7 @@ def soundcloud_search(query: str, limit: int = 5):
         return []
 
 
-def extract_tracks(query: str, platform: str = "all", limit: int = 8):
+def extract_tracks(query: str, platform: str = "all", limit: int = 8, public_base: str = ""):
     is_url = bool(URL_REGEX.match(query.strip()))
     target = query.strip()
     if not is_url:
@@ -345,11 +356,21 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8):
 
     tracks = []
     yt_err = None
-    try:
-        tracks = ytdlp_extract(target, query)
-    except Exception as exc:
-        yt_err = exc
-        logging.warning("yt-dlp failed (%s), trying fallbacks...", exc)
+
+    # Try web_safari/tv_embedded/mweb first (works with cookies & iOS AVPlayer), then default/android
+    client_attempts = [
+        ["web_safari", "tv_embedded", "mweb"],
+        ["android_vr", "android", "ios"],
+        None,
+    ]
+    for clients in client_attempts:
+        try:
+            tracks = ytdlp_extract(target, query, clients=clients)
+            if tracks:
+                break
+        except Exception as exc:
+            yt_err = exc
+            logging.warning("yt-dlp attempt (%s) failed: %s", clients, exc)
 
     if not tracks:
         if is_url:
@@ -369,7 +390,19 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8):
     if not tracks and yt_err:
         raise yt_err
 
+    if public_base:
+        for t in tracks:
+            t["streamURL"] = wrap_proxy_if_needed(t["streamURL"], public_base)
+
     return is_url, tracks
+
+
+def get_public_base():
+    proto = request.headers.get("X-Forwarded-Proto", "https")
+    host = request.headers.get("Host", "")
+    if host:
+        return f"{proto}://{host}"
+    return request.host_url.rstrip("/")
 
 
 @app.route("/", methods=["GET"])
@@ -389,7 +422,7 @@ def resolve():
         return jsonify({"status": "error", "error": "Missing query parameter 'q'"}), 400
 
     try:
-        is_url, tracks = extract_tracks(q, platform=platform)
+        is_url, tracks = extract_tracks(q, platform=platform, public_base=get_public_base())
         return jsonify({
             "status": "ok",
             "query_type": "url" if is_url else "search",
@@ -407,7 +440,7 @@ def related():
     if not q:
         return jsonify({"status": "error", "error": "Missing query parameter 'q'"}), 400
     try:
-        _, tracks = extract_tracks(f"{q} audio", platform="all", limit=5)
+        _, tracks = extract_tracks(f"{q} audio", platform="all", limit=5, public_base=get_public_base())
         filtered = [t for t in tracks if t["id"] != exclude_id]
         return jsonify({"status": "ok", "tracks": filtered or tracks})
     except Exception as exc:
@@ -420,10 +453,26 @@ def proxy_stream():
     target_url = request.args.get("url", "")
     if not URL_REGEX.match(target_url):
         return jsonify({"error": "Invalid URL"}), 400
-    r = requests.get(target_url, stream=True, timeout=20)
+
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+    }
+    if "Range" in request.headers:
+        req_headers["Range"] = request.headers["Range"]
+
+    r = requests.get(target_url, headers=req_headers, stream=True, timeout=25)
+    resp_headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Type": r.headers.get("Content-Type", "audio/mp4"),
+    }
+    for h in ("Content-Length", "Content-Range"):
+        if h in r.headers:
+            resp_headers[h] = r.headers[h]
+
     return Response(
-        r.iter_content(chunk_size=16384),
-        content_type=r.headers.get("Content-Type", "audio/mpeg"),
+        r.iter_content(chunk_size=32768),
+        status=r.status_code,
+        headers=resp_headers,
     )
 
 
@@ -472,7 +521,7 @@ def run_telegram_bot():
             )
 
         async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (yt-dlp + InnerTube + Piped + SoundCloud fallback)!")
+            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (web_safari + Proxy Range + SoundCloud)!")
 
         async def send_single_track(msg, query: str, platform: str = "all"):
             _, tracks = extract_tracks(query, platform=platform, limit=1)
