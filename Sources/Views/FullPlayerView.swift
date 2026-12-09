@@ -12,7 +12,7 @@ struct FullPlayerView: View {
             let artSize = min(geo.size.width * 0.72, isCompactHeight ? 210 : 300)
 
             ZStack {
-                AppTheme.bgPrimary.ignoresSafeArea()
+                AppBackgroundView()
 
                 VStack(spacing: isCompactHeight ? 14 : 22) {
                     Capsule()
@@ -32,12 +32,33 @@ struct FullPlayerView: View {
                             .foregroundColor(AppTheme.neonCyan)
                         Spacer()
                         if let track = player.currentTrack {
-                            Button {
-                                player.toggleFavorite(track)
-                            } label: {
-                                Image(systemName: player.isFavorite(track) ? "heart.fill" : "heart")
-                                    .font(.title3)
-                                    .foregroundColor(player.isFavorite(track) ? .pink : .white)
+                            HStack(spacing: 14) {
+                                if let localURL = player.localFileURL(for: track) {
+                                    ShareLink(item: localURL) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.title3)
+                                            .foregroundColor(AppTheme.neonCyan)
+                                    }
+                                } else if player.downloadingIDs.contains(track.id) {
+                                    ProgressView()
+                                        .tint(AppTheme.neonCyan)
+                                } else {
+                                    Button {
+                                        player.downloadTrack(track)
+                                    } label: {
+                                        Image(systemName: "arrow.down.circle")
+                                            .font(.title3)
+                                            .foregroundColor(.white)
+                                    }
+                                }
+
+                                Button {
+                                    player.toggleFavorite(track)
+                                } label: {
+                                    Image(systemName: player.isFavorite(track) ? "heart.fill" : "heart")
+                                        .font(.title3)
+                                        .foregroundColor(player.isFavorite(track) ? .pink : .white)
+                                }
                             }
                         }
                     }
