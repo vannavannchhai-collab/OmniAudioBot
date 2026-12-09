@@ -14,6 +14,10 @@ final class BotViewModel: ObservableObject {
     @Published var selectedPlatform: AudioPlatform = .all
     @Published var results: [AudioTrack] = []
     @Published var isLoading: Bool = false
+    @Published var isLoadingMore: Bool = false
+    @Published var hasMoreResults: Bool = false
+    private var lastSearchQuery: String = ""
+    private var currentOffset: Int = 0
     @Published var errorMessage: String?
     @Published var botStatusMessage: String = "សរសេរចំណងជើង, Paste លីង ឬវាយ /help ដើម្បីមើល Command"
 
@@ -147,19 +151,25 @@ final class BotViewModel: ObservableObject {
     private func performSearch(query: String, autoPlayFirst: Bool, addToQueueOnly: Bool) async {
         let isURL = query.lowercased().hasPrefix("http://") || query.lowercased().hasPrefix("https://")
         isLoading = true
+        isLoadingMore = false
         errorMessage = nil
+        currentOffset = 0
+        lastSearchQuery = isURL ? "" : query
+        hasMoreResults = false
         botStatusMessage = isURL ? "កំពុងទាញយក Audio ពីលីង..." : "កំពុងស្វែងរក \"\(query)\"..."
 
         do {
-            let tracks = try await fetchFromBackend(query: query)
+            let (tracks, hasMore) = try await fetchFromBackend(query: query, offset: 0, limit: 12)
             self.results = tracks
+            self.currentOffset = tracks.count
+            self.hasMoreResults = !isURL && (hasMore || tracks.count >= 12)
             if tracks.isEmpty {
                 self.botStatusMessage = "រកមិនឃើញលទ្ធផលទេ សូមសាកល្បងពាក្យគន្លឹះផ្សេង"
             } else if addToQueueOnly, let first = tracks.first {
                 AudioPlayerManager.shared.addToQueue(first)
                 self.botStatusMessage = "➕ បានបន្ថែម \"\(first.title)\" ចូល Queue"
             } else {
-                self.botStatusMessage = "រកឃើញ \(tracks.count) បទ • ចុចដើម្បីចាក់ភ្លាមៗ"
+                self.botStatusMessage = "រកឃើញ \(tracks.count) បទ • អូសចុះក្រោមដើម្បីមើលបន្ថែម"
                 if autoPlayFirst, let first = tracks.first {
                     AudioPlayerManager.shared.play(track: first, inList: tracks)
                 }
@@ -172,19 +182,45 @@ final class BotViewModel: ObservableObject {
         isLoading = false
     }
 
-    private func fetchFromBackend(query: String) async throws -> [AudioTrack] {
+    func loadMoreResultsIfNeeded(currentTrack: AudioTrack) async {
+        guard hasMoreResults, !isLoading, !isLoadingMore, !lastSearchQuery.isEmpty else { return }
+        guard let idx = results.firstIndex(where: { $0.id == currentTrack.id }), idx >= results.count - 2 else {
+            return
+        }
+
+        isLoadingMore = true
+        do {
+            let (newTracks, hasMore) = try await fetchFromBackend(query: lastSearchQuery, offset: currentOffset, limit: 12)
+            let existingIDs = Set(results.map { $0.id })
+            let uniqueNew = newTracks.filter { !existingIDs.contains($0.id) }
+            if !uniqueNew.isEmpty {
+                results.append(contentsOf: uniqueNew)
+                currentOffset += newTracks.count
+                hasMoreResults = hasMore || newTracks.count >= 12
+            } else {
+                hasMoreResults = false
+            }
+        } catch {
+            // Keep existing results silently on load-more error
+        }
+        isLoadingMore = false
+    }
+
+    private func fetchFromBackend(query: String, offset: Int = 0, limit: Int = 12) async throws -> ([AudioTrack], Bool) {
         let cleanBase = backendURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard var components = URLComponents(string: "\(cleanBase)/api/resolve") else {
             throw URLError(.badURL)
         }
         components.queryItems = [
             URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "platform", value: selectedPlatform.rawValue.lowercased())
+            URLQueryItem(name: "platform", value: selectedPlatform.rawValue.lowercased()),
+            URLQueryItem(name: "offset", value: String(offset)),
+            URLQueryItem(name: "limit", value: String(limit))
         ]
         guard let url = components.url else { throw URLError(.badURL) }
 
         var request = URLRequest(url: url)
-        request.timeoutInterval = 35
+        request.timeoutInterval = 90
 
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -198,7 +234,7 @@ final class BotViewModel: ObservableObject {
         if let err = decoded.error, !err.isEmpty {
             throw NSError(domain: "OmniAudio", code: -1, userInfo: [NSLocalizedDescriptionKey: err])
         }
-        return decoded.tracks ?? []
+        return (decoded.tracks ?? [], decoded.has_more ?? false)
     }
 
     func pasteFromClipboardAndPlay() {
