@@ -188,8 +188,9 @@ final class BotViewModel: ObservableObject {
 
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let serverErr = (try? JSONDecoder().decode(ResolveResponse.self, from: data))?.error
             throw NSError(domain: "OmniAudio", code: http.statusCode, userInfo: [
-                NSLocalizedDescriptionKey: "Server error (HTTP \(http.statusCode))"
+                NSLocalizedDescriptionKey: serverErr ?? "Server error (HTTP \(http.statusCode))"
             ])
         }
 
