@@ -8,7 +8,7 @@ struct BotSearchView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                AppTheme.bgPrimary.ignoresSafeArea()
+                AppBackgroundView()
 
                 ScrollView {
                     VStack(spacing: 16) {
@@ -38,9 +38,12 @@ struct BotSearchView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "waveform.circle.fill")
-                            .foregroundStyle(AppTheme.primaryGradient)
+                    HStack(spacing: 8) {
+                        Image("AppLogo")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 24, height: 24)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         Text("OmniAudio Bot")
                             .font(.headline.weight(.bold))
                             .foregroundColor(.white)
@@ -223,7 +226,7 @@ struct BotSearchView: View {
 
     private var resultsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("លទ្ធផល (\(botVM.results.count))")
+            Text("លទ្ធផល (\(botVM.results.count)\(botVM.hasMoreResults ? "+" : ""))")
                 .font(.subheadline.weight(.bold))
                 .foregroundColor(AppTheme.textSecondary)
 
@@ -232,6 +235,23 @@ struct BotSearchView: View {
                     TrackRowView(track: track) {
                         player.play(track: track, inList: botVM.results)
                     }
+                    .onAppear {
+                        Task {
+                            await botVM.loadMoreResultsIfNeeded(currentTrack: track)
+                        }
+                    }
+                }
+
+                if botVM.isLoadingMore {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                            .tint(AppTheme.neonCyan)
+                        Text("កំពុងទាញបទបន្ថែម...")
+                            .font(.caption)
+                            .foregroundColor(AppTheme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
                 }
             }
         }
