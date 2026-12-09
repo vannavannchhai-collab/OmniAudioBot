@@ -63,12 +63,14 @@ struct ResolveResponse: Codable {
     let status: String
     let queryType: String?
     let tracks: [AudioTrack]?
+    let has_more: Bool?
     let error: String?
 
     enum CodingKeys: String, CodingKey {
         case status
         case queryType = "query_type"
         case tracks
+        case has_more
         case error
     }
 }
