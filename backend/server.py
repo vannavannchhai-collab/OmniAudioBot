@@ -370,7 +370,7 @@ def soundcloud_search(query: str, limit: int = 5):
 
 
 
-def ytdlp_flat_search(query: str, limit: int = 8):
+def ytdlp_flat_search(query: str, limit: int = 12, offset: int = 0):
     cookie_file = get_cookiefile()
     ydl_opts = {
         "quiet": True,
@@ -384,9 +384,11 @@ def ytdlp_flat_search(query: str, limit: int = 8):
         ydl_opts["cookiefile"] = cookie_file
 
     results = []
+    fetch_total = max(limit + offset, limit)
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
-        for entry in (info.get("entries") or []):
+        info = ydl.extract_info(f"ytsearch{fetch_total}:{query}", download=False)
+        entries = list(info.get("entries") or [])
+        for entry in entries[offset:offset + limit]:
             if not entry:
                 continue
             vid = str(entry.get("id") or "").strip()
@@ -464,19 +466,19 @@ def stream_proxied_url(target_url: str):
     )
 
 
-def extract_tracks(query: str, platform: str = "all", limit: int = 8, public_base: str = ""):
+def extract_tracks(query: str, platform: str = "all", limit: int = 12, offset: int = 0, public_base: str = ""):
     is_url = bool(URL_REGEX.match(query.strip()))
     target = query.strip()
     if not is_url and platform != "soundcloud" and public_base:
         try:
-            flat_items = ytdlp_flat_search(target, limit=limit)
+            flat_items = ytdlp_flat_search(target, limit=limit, offset=offset)
             if flat_items:
                 fast_tracks = []
                 base = public_base.rstrip("/")
                 for idx, item in enumerate(flat_items):
                     vid = item["id"]
                     stream_url = f"{base}/api/stream/{vid}"
-                    if idx == 0:
+                    if idx == 0 and offset == 0:
                         raw_url = resolve_raw_youtube_stream(vid)
                         if raw_url:
                             stream_url = wrap_proxy_if_needed(raw_url, public_base)
@@ -589,16 +591,25 @@ def debug_resolve():
 def resolve():
     q = (request.args.get("q") or "").strip()
     platform = (request.args.get("platform") or "all").strip().lower()
+    try:
+        offset = max(0, int(request.args.get("offset", "0")))
+    except ValueError:
+        offset = 0
+    try:
+        limit = min(30, max(1, int(request.args.get("limit", "12"))))
+    except ValueError:
+        limit = 12
     if not q:
         return jsonify({"status": "error", "error": "Missing query parameter 'q'"}), 400
 
     try:
-        is_url, tracks = extract_tracks(q, platform=platform, public_base=get_public_base())
-        if not tracks:
+        is_url, tracks = extract_tracks(q, platform=platform, limit=limit, offset=offset, public_base=get_public_base())
+        if not tracks and offset == 0:
             return jsonify({"status": "error", "error": "No playable audio stream found for this link/query"}), 404
         return jsonify({
             "status": "ok",
             "query_type": "url" if is_url else "search",
+            "has_more": (not is_url) and len(tracks) >= limit,
             "tracks": tracks,
         })
     except Exception as exc:
