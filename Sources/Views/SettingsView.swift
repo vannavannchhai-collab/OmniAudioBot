@@ -31,7 +31,7 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .scrollContentBackground(.hidden)
-            .background(AppTheme.bgPrimary)
+            .background(AppBackgroundView())
         }
     }
 }
