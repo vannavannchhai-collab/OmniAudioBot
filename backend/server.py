@@ -443,24 +443,30 @@ def resolve_raw_youtube_stream(video_id: str) -> str:
     return raw_url
 
 
-def stream_proxied_url(target_url: str):
+def stream_proxied_url(target_url: str, as_download: bool = False):
     req_headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
     }
     if "Range" in request.headers:
         req_headers["Range"] = request.headers["Range"]
 
-    r = requests.get(target_url, headers=req_headers, stream=True, timeout=25)
+    r = requests.get(target_url, headers=req_headers, stream=True, timeout=(15, 60))
+    if r.status_code in (403, 410):
+        r.close()
+        return None
+
     resp_headers = {
         "Accept-Ranges": "bytes",
         "Content-Type": r.headers.get("Content-Type", "audio/mp4"),
     }
+    if as_download:
+        resp_headers["Content-Disposition"] = 'attachment; filename="omniaudio.m4a"'
     for h in ("Content-Length", "Content-Range"):
         if h in r.headers:
             resp_headers[h] = r.headers[h]
 
     return Response(
-        r.iter_content(chunk_size=32768),
+        r.iter_content(chunk_size=65536),
         status=r.status_code,
         headers=resp_headers,
     )
@@ -675,10 +681,20 @@ def related():
 def stream_by_id(video_id):
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", video_id or ""):
         return jsonify({"error": "Invalid video ID"}), 400
+    as_download = request.args.get("download") == "1"
     raw_url = resolve_raw_youtube_stream(video_id)
     if not raw_url:
         return jsonify({"error": "Could not resolve audio stream"}), 404
-    return stream_proxied_url(raw_url)
+    resp = stream_proxied_url(raw_url, as_download=as_download)
+    if resp is None:
+        STREAM_URL_CACHE.pop(video_id, None)
+        raw_url = resolve_raw_youtube_stream(video_id)
+        if not raw_url:
+            return jsonify({"error": "Stream expired and could not refresh"}), 502
+        resp = stream_proxied_url(raw_url, as_download=as_download)
+        if resp is None:
+            return jsonify({"error": "Upstream returned 403/410"}), 502
+    return resp
 
 
 @app.route("/api/proxy", methods=["GET"])
@@ -686,7 +702,10 @@ def proxy_stream():
     target_url = request.args.get("url", "")
     if not URL_REGEX.match(target_url):
         return jsonify({"error": "Invalid URL"}), 400
-    return stream_proxied_url(target_url)
+    resp = stream_proxied_url(target_url)
+    if resp is None:
+        return jsonify({"error": "Upstream returned 403/410"}), 502
+    return resp
 
 
 def run_telegram_bot():
