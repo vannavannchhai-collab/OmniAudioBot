@@ -33,9 +33,12 @@ def get_cookiefile():
     raw_cookies = os.getenv("YOUTUBE_COOKIES", "").strip()
     if not raw_cookies:
         return None
+    cleaned = raw_cookies.replace("\r\n", "\n").strip() + "\n"
+    if not cleaned.startswith("# Netscape"):
+        cleaned = "# Netscape HTTP Cookie File\n" + cleaned
     cookie_path = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
     with open(cookie_path, "w", encoding="utf-8") as f:
-        f.write(raw_cookies)
+        f.write(cleaned)
     return cookie_path
 
 
@@ -69,6 +72,31 @@ def extract_youtube_id(url: str):
     return None
 
 
+def clean_search_title(title: str) -> str:
+    s = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", title or "")
+    s = re.sub(r"#\S+", " ", s)
+    s = s.split("|")[0].split("//")[0]
+    s = re.sub(r"\s+", " ", s).strip(" -–—|")
+    return s
+
+
+def youtube_oembed_title(url: str):
+    """Fetch video title/author without triggering YouTube bot check."""
+    try:
+        r = requests.get(
+            f"https://www.youtube.com/oembed?url={quote_plus(url)}&format=json",
+            timeout=6,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            title = clean_search_title(data.get("title") or "")
+            author = (data.get("author_name") or "").strip()
+            return title, author
+    except Exception as exc:
+        logging.warning("oEmbed failed: %s", exc)
+    return None, None
+
+
 def innertube_fetch_video(video_id: str):
     """Direct YouTube InnerTube IOS client fallback."""
     try:
@@ -92,7 +120,7 @@ def innertube_fetch_video(video_id: str):
             "Content-Type": "application/json",
             "User-Agent": "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_0 like Mac OS X)",
         }
-        r = requests.post(endpoint, json=payload, headers=headers, timeout=12)
+        r = requests.post(endpoint, json=payload, headers=headers, timeout=10)
         if r.status_code != 200:
             return []
         data = r.json()
@@ -129,7 +157,7 @@ def innertube_fetch_video(video_id: str):
 def piped_fetch_video(video_id: str):
     for base in PIPED_INSTANCES:
         try:
-            r = requests.get(f"{base}/streams/{video_id}", timeout=8)
+            r = requests.get(f"{base}/streams/{video_id}", timeout=6)
             if r.status_code != 200:
                 continue
             data = r.json()
@@ -161,7 +189,7 @@ def piped_fetch_video(video_id: str):
 def invidious_fetch_video(video_id: str):
     for base in INVIDIOUS_INSTANCES:
         try:
-            r = requests.get(f"{base}/api/v1/videos/{video_id}", timeout=8)
+            r = requests.get(f"{base}/api/v1/videos/{video_id}", timeout=6)
             if r.status_code != 200:
                 continue
             data = r.json()
@@ -193,12 +221,90 @@ def invidious_fetch_video(video_id: str):
     return []
 
 
+def pick_best_audio_url(entry: dict):
+    formats = entry.get("formats") or []
+    # 1. Audio-only m4a/mp4 (best for iOS AVPlayer)
+    m4a_audio = [
+        f for f in formats
+        if f.get("url") and f.get("acodec") not in (None, "none")
+        and f.get("vcodec") in (None, "none")
+        and (f.get("ext") == "m4a" or "mp4" in (f.get("ext") or ""))
+    ]
+    if m4a_audio:
+        return m4a_audio[-1]["url"]
+    # 2. Any audio-only format
+    any_audio = [
+        f for f in formats
+        if f.get("url") and f.get("acodec") not in (None, "none")
+        and f.get("vcodec") in (None, "none")
+    ]
+    if any_audio:
+        return any_audio[-1]["url"]
+    # 3. Any format with audio (e.g. mp4 muxed stream, playable by AVPlayer)
+    muxed = [
+        f for f in formats
+        if f.get("url") and f.get("acodec") not in (None, "none")
+    ]
+    if muxed:
+        return muxed[-1]["url"]
+    return entry.get("url")
+
+
+def ytdlp_extract(target: str, original_query: str):
+    cookie_file = get_cookiefile()
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": False,
+        "noplaylist": True,
+        "nocheckcertificate": True,
+        "geo_bypass": True,
+        "ignore_no_formats_error": True,
+    }
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
+    else:
+        ydl_opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android", "ios", "tv_embedded", "web"],
+            }
+        }
+
+    tracks = []
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(target, download=False)
+        entries = info.get("entries") if isinstance(info, dict) and "entries" in info else [info]
+
+        for entry in entries:
+            if not entry:
+                continue
+            stream_url = pick_best_audio_url(entry)
+            if not stream_url:
+                continue
+
+            track_id = str(entry.get("id") or abs(hash(stream_url)))
+            track = {
+                "id": track_id,
+                "title": entry.get("title") or "Unknown Audio",
+                "artist": entry.get("uploader") or entry.get("channel") or "Unknown Artist",
+                "platform": detect_platform(entry.get("extractor") or entry.get("webpage_url") or original_query),
+                "duration": float(entry.get("duration") or 0),
+                "thumbnailURL": entry.get("thumbnail"),
+                "streamURL": stream_url,
+                "webpageURL": entry.get("webpage_url") or original_query,
+            }
+            TRACK_CACHE[track_id] = track
+            tracks.append(track)
+    return tracks
+
+
 def piped_search(query: str, limit: int = 6):
     for base in PIPED_INSTANCES:
         try:
-            r = requests.get(f"{base}/search?q={quote_plus(query)}&filter=music_songs", timeout=8)
+            r = requests.get(f"{base}/search?q={quote_plus(query)}&filter=music_songs", timeout=6)
             if r.status_code != 200:
-                r = requests.get(f"{base}/search?q={quote_plus(query)}&filter=videos", timeout=8)
+                r = requests.get(f"{base}/search?q={quote_plus(query)}&filter=videos", timeout=6)
             if r.status_code != 200:
                 continue
             items = (r.json() or {}).get("items") or []
@@ -208,7 +314,7 @@ def piped_search(query: str, limit: int = 6):
                 vid = url_part.split("v=")[-1].split("&")[0] if "v=" in url_part else ""
                 if not vid:
                     continue
-                resolved = piped_fetch_video(vid) or innertube_fetch_video(vid)
+                resolved = innertube_fetch_video(vid) or piped_fetch_video(vid)
                 if resolved:
                     tracks.extend(resolved)
                 if len(tracks) >= limit:
@@ -220,27 +326,16 @@ def piped_search(query: str, limit: int = 6):
     return []
 
 
+def soundcloud_search(query: str, limit: int = 5):
+    try:
+        return ytdlp_extract(f"scsearch{limit}:{query}", query)
+    except Exception as exc:
+        logging.warning("SoundCloud search failed: %s", exc)
+        return []
+
+
 def extract_tracks(query: str, platform: str = "all", limit: int = 8):
     is_url = bool(URL_REGEX.match(query.strip()))
-    ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "extract_flat": False,
-        "noplaylist": True,
-        "nocheckcertificate": True,
-        "geo_bypass": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "tv_embedded", "web_embedded"],
-            }
-        },
-    }
-    cookie_file = get_cookiefile()
-    if cookie_file:
-        ydl_opts["cookiefile"] = cookie_file
-
     target = query.strip()
     if not is_url:
         if platform == "soundcloud":
@@ -251,37 +346,7 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8):
     tracks = []
     yt_err = None
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target, download=False)
-            entries = info.get("entries") if isinstance(info, dict) and "entries" in info else [info]
-
-            for entry in entries:
-                if not entry:
-                    continue
-                stream_url = entry.get("url")
-                if not stream_url and entry.get("formats"):
-                    audio_formats = [
-                        f for f in entry["formats"]
-                        if f.get("acodec") != "none" and f.get("url")
-                    ]
-                    if audio_formats:
-                        stream_url = audio_formats[-1]["url"]
-                if not stream_url:
-                    continue
-
-                track_id = str(entry.get("id") or abs(hash(stream_url)))
-                track = {
-                    "id": track_id,
-                    "title": entry.get("title") or "Unknown Audio",
-                    "artist": entry.get("uploader") or entry.get("channel") or "Unknown Artist",
-                    "platform": detect_platform(entry.get("extractor") or entry.get("webpage_url") or query),
-                    "duration": float(entry.get("duration") or 0),
-                    "thumbnailURL": entry.get("thumbnail"),
-                    "streamURL": stream_url,
-                    "webpageURL": entry.get("webpage_url") or query,
-                }
-                TRACK_CACHE[track_id] = track
-                tracks.append(track)
+        tracks = ytdlp_extract(target, query)
     except Exception as exc:
         yt_err = exc
         logging.warning("yt-dlp failed (%s), trying fallbacks...", exc)
@@ -291,8 +356,15 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8):
             vid = extract_youtube_id(query)
             if vid:
                 tracks = innertube_fetch_video(vid) or piped_fetch_video(vid) or invidious_fetch_video(vid)
+                if not tracks:
+                    clean_title, author = youtube_oembed_title(query)
+                    for candidate in [clean_title, f"{clean_title} {author}".strip() if clean_title and author else None]:
+                        if candidate:
+                            tracks = soundcloud_search(candidate, limit=3)
+                            if tracks:
+                                break
         else:
-            tracks = piped_search(query, limit=min(limit, 5))
+            tracks = piped_search(query, limit=min(limit, 5)) or soundcloud_search(query, limit=min(limit, 5))
 
     if not tracks and yt_err:
         raise yt_err
@@ -302,7 +374,11 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8):
 
 @app.route("/", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "OmniAudio Bot Backend"})
+    return jsonify({
+        "status": "ok",
+        "service": "OmniAudio Bot Backend",
+        "cookies_loaded": bool(os.getenv("YOUTUBE_COOKIES", "").strip()),
+    })
 
 
 @app.route("/api/resolve", methods=["GET"])
@@ -396,7 +472,7 @@ def run_telegram_bot():
             )
 
         async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (yt-dlp + InnerTube + Piped/Invidious ready)!")
+            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (yt-dlp + InnerTube + Piped + SoundCloud fallback)!")
 
         async def send_single_track(msg, query: str, platform: str = "all"):
             _, tracks = extract_tracks(query, platform=platform, limit=1)
