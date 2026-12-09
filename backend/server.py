@@ -493,12 +493,49 @@ def resolve():
 def related():
     q = (request.args.get("q") or "").strip()
     exclude_id = (request.args.get("exclude_id") or "").strip()
+    exclude_ids_raw = (request.args.get("exclude_ids") or "").strip()
+    excluded = {x.strip() for x in exclude_ids_raw.split(",") if x.strip()}
+    if exclude_id:
+        excluded.add(exclude_id)
     if not q:
         return jsonify({"status": "error", "error": "Missing query parameter 'q'"}), 400
+
+    public_base = get_public_base()
+    tracks = []
     try:
-        _, tracks = extract_tracks(f"{q} audio", platform="all", limit=5, public_base=get_public_base())
-        filtered = [t for t in tracks if t["id"] != exclude_id]
-        return jsonify({"status": "ok", "tracks": filtered or tracks})
+        # 1. If exclude_id looks like a YouTube video ID, try YouTube Radio Mix (RD<id>) like Jockie Music
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", exclude_id):
+            try:
+                mix_url = f"https://www.youtube.com/watch?v={exclude_id}&list=RD{exclude_id}"
+                ydl_mix = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "extract_flat": "in_playlist",
+                    "playlistend": 8,
+                    "nocheckcertificate": True,
+                }
+                cookie_file = get_cookiefile()
+                if cookie_file:
+                    ydl_mix["cookiefile"] = cookie_file
+                with yt_dlp.YoutubeDL(ydl_mix) as ydl:
+                    info = ydl.extract_info(mix_url, download=False)
+                    for entry in (info.get("entries") or []):
+                        vid = entry.get("id")
+                        if vid and vid not in excluded:
+                            _, resolved = extract_tracks(f"https://www.youtube.com/watch?v={vid}", platform="youtube", limit=1, public_base=public_base)
+                            if resolved:
+                                tracks.extend(resolved)
+                                break
+            except Exception as mix_exc:
+                logging.warning("YouTube Mix fallback failed: %s", mix_exc)
+
+        # 2. Fallback to smart search (YouTube / SoundCloud)
+        if not tracks:
+            clean_q = clean_search_title(q) or q
+            _, found = extract_tracks(clean_q, platform="all", limit=6, public_base=public_base)
+            tracks = [t for t in found if t["id"] not in excluded] or found
+
+        return jsonify({"status": "ok", "tracks": tracks})
     except Exception as exc:
         logging.exception("Related failed")
         return jsonify({"status": "error", "error": str(exc)}), 500
