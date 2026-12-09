@@ -13,6 +13,7 @@ final class AudioPlayerManager: ObservableObject {
     @Published var favorites: [AudioTrack] = []
     @Published var downloadedTracks: [AudioTrack] = []
     @Published var downloadingIDs: Set<String> = []
+    @Published var downloadProgress: [String: Double] = [:]
 
     @Published var isPlaying: Bool = false
     @Published var isBuffering: Bool = false
@@ -393,24 +394,61 @@ final class AudioPlayerManager: ObservableObject {
         localFileURL(for: track) != nil
     }
 
+    private func downloadSourceURL(for track: AudioTrack) -> URL? {
+        let backendBase = (UserDefaults.standard.string(forKey: "omniaudio_backend_url") ?? "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let isYouTubeID = track.platform.lowercased() == "youtube"
+            && track.id.count == 11
+            && !backendBase.isEmpty
+        if isYouTubeID, let freshURL = URL(string: "\(backendBase)/api/stream/\(track.id)?download=1") {
+            return freshURL
+        }
+        return URL(string: track.streamURL)
+    }
+
     func downloadTrack(_ track: AudioTrack) {
         guard !downloadingIDs.contains(track.id), !isDownloaded(track) else { return }
-        guard let remoteURL = URL(string: track.streamURL) else { return }
+        guard let remoteURL = downloadSourceURL(for: track) else { return }
 
         downloadingIDs.insert(track.id)
+        downloadProgress[track.id] = 0.0
         Task {
             do {
                 var request = URLRequest(url: remoteURL)
-                request.timeoutInterval = 120
-                let (tempURL, response) = try await URLSession.shared.download(for: request)
-                let mime = (response as? HTTPURLResponse)?.mimeType?.lowercased() ?? ""
+                request.timeoutInterval = 300
+                let (tempURL, response) = try await downloadWithProgress(request: request) { [weak self] prog in
+                    Task { @MainActor in
+                        self?.downloadProgress[track.id] = prog
+                    }
+                }
+                defer { try? FileManager.default.removeItem(at: tempURL) }
+
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    downloadingIDs.remove(track.id)
+                    downloadProgress.removeValue(forKey: track.id)
+                    return
+                }
+                let mime = http.mimeType?.lowercased() ?? ""
+                if mime.contains("json") || mime.contains("html") || mime.contains("text") {
+                    downloadingIDs.remove(track.id)
+                    downloadProgress.removeValue(forKey: track.id)
+                    return
+                }
                 let ext = (mime.contains("mpeg") || track.streamURL.lowercased().contains(".mp3")) ? "mp3" : "m4a"
                 let destURL = downloadsDirectory.appendingPathComponent("\(safeFileBase(for: track.id)).\(ext)")
                 if FileManager.default.fileExists(atPath: destURL.path) {
                     try? FileManager.default.removeItem(at: destURL)
                 }
+                let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+                let fileSize = (attrs[.size] as? Int64) ?? 0
+                guard fileSize > 20_000 else {
+                    downloadingIDs.remove(track.id)
+                    downloadProgress.removeValue(forKey: track.id)
+                    return
+                }
                 try FileManager.default.moveItem(at: tempURL, to: destURL)
 
+                downloadProgress[track.id] = 1.0
                 if !downloadedTracks.contains(where: { $0.id == track.id }) {
                     downloadedTracks.insert(track, at: 0)
                     saveDownloads()
@@ -419,6 +457,20 @@ final class AudioPlayerManager: ObservableObject {
                 print("Download error: \(error.localizedDescription)")
             }
             downloadingIDs.remove(track.id)
+            downloadProgress.removeValue(forKey: track.id)
+        }
+    }
+
+    private func downloadWithProgress(
+        request: URLRequest,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> (URL, URLResponse?) {
+        try await withCheckedThrowingContinuation { continuation in
+            let delegate = TrackDownloadDelegate(onProgress: onProgress, continuation: continuation)
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            delegate.session = session
+            let task = session.downloadTask(with: request)
+            task.resume()
         }
     }
 
@@ -511,5 +563,62 @@ final class AudioPlayerManager: ObservableObject {
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? playbackRate : 0.0
         info[MPMediaItemPropertyPlaybackDuration] = duration
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
+
+
+private final class TrackDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+    private let onProgress: @Sendable (Double) -> Void
+    private var continuation: CheckedContinuation<(URL, URLResponse?), Error>?
+    private var hasResumed = false
+    var session: URLSession?
+
+    init(
+        onProgress: @escaping @Sendable (Double) -> Void,
+        continuation: CheckedContinuation<(URL, URLResponse?), Error>
+    ) {
+        self.onProgress = onProgress
+        self.continuation = continuation
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        if totalBytesExpectedToWrite > 0 {
+            let progress = min(max(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite), 0.0), 1.0)
+            onProgress(progress)
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let safeTemp = FileManager.default.temporaryDirectory.appendingPathComponent("dl_\(UUID().uuidString).tmp")
+        do {
+            try FileManager.default.copyItem(at: location, to: safeTemp)
+            if !hasResumed {
+                hasResumed = true
+                continuation?.resume(returning: (safeTemp, downloadTask.response))
+                continuation = nil
+            }
+        } catch {
+            if !hasResumed {
+                hasResumed = true
+                continuation?.resume(throwing: error)
+                continuation = nil
+            }
+        }
+        session.finishTasksAndInvalidate()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error = error, !hasResumed {
+            hasResumed = true
+            continuation?.resume(throwing: error)
+            continuation = nil
+        }
+        session.finishTasksAndInvalidate()
     }
 }
