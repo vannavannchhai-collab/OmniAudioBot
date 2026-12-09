@@ -1,4 +1,5 @@
 import os
+import time
 import re
 import shutil
 import tempfile
@@ -14,6 +15,7 @@ app = Flask(__name__)
 
 URL_REGEX = re.compile(r"^https?://", re.IGNORECASE)
 TRACK_CACHE = {}
+STREAM_URL_CACHE = {}
 
 PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks",
@@ -367,9 +369,124 @@ def soundcloud_search(query: str, limit: int = 5):
         return []
 
 
+
+def ytdlp_flat_search(query: str, limit: int = 8):
+    cookie_file = get_cookiefile()
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+        "nocheckcertificate": True,
+        "geo_bypass": True,
+    }
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
+
+    results = []
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+        for entry in (info.get("entries") or []):
+            if not entry:
+                continue
+            vid = str(entry.get("id") or "").strip()
+            if not vid:
+                continue
+            thumb = entry.get("thumbnail")
+            if not thumb and entry.get("thumbnails"):
+                thumb = entry["thumbnails"][-1].get("url")
+            if not thumb and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+                thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            results.append({
+                "id": vid,
+                "title": entry.get("title") or "YouTube Audio",
+                "artist": entry.get("uploader") or entry.get("channel") or "YouTube",
+                "platform": "YouTube",
+                "duration": float(entry.get("duration") or 0),
+                "thumbnailURL": thumb,
+                "webpageURL": entry.get("url") if str(entry.get("url") or "").startswith("http") else f"https://www.youtube.com/watch?v={vid}",
+            })
+    return results
+
+
+def resolve_raw_youtube_stream(video_id: str) -> str:
+    now = time.time()
+    cached = STREAM_URL_CACHE.get(video_id)
+    if cached and (now - cached[1]) < 3600:
+        return cached[0]
+
+    yt_url = f"https://www.youtube.com/watch?v={video_id}"
+    attempts = [
+        (["web_safari", "tv_embedded", "mweb"], True),
+        (None, True),
+        (["android_vr", "ios"], False),
+    ]
+    raw_url = None
+    for clients, use_cookies in attempts:
+        try:
+            res = ytdlp_extract(yt_url, yt_url, clients=clients, use_cookies=use_cookies)
+            if res and res[0].get("streamURL"):
+                raw_url = res[0]["streamURL"]
+                break
+        except Exception as exc:
+            logging.warning("Lazy stream resolve (%s) failed for %s: %s", clients, video_id, exc)
+
+    if not raw_url:
+        fallback = pytubefix_fetch_video(yt_url) or innertube_fetch_video(video_id) or piped_fetch_video(video_id) or invidious_fetch_video(video_id)
+        if fallback and fallback[0].get("streamURL"):
+            raw_url = fallback[0]["streamURL"]
+
+    if raw_url:
+        STREAM_URL_CACHE[video_id] = (raw_url, now)
+    return raw_url
+
+
+def stream_proxied_url(target_url: str):
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+    }
+    if "Range" in request.headers:
+        req_headers["Range"] = request.headers["Range"]
+
+    r = requests.get(target_url, headers=req_headers, stream=True, timeout=25)
+    resp_headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Type": r.headers.get("Content-Type", "audio/mp4"),
+    }
+    for h in ("Content-Length", "Content-Range"):
+        if h in r.headers:
+            resp_headers[h] = r.headers[h]
+
+    return Response(
+        r.iter_content(chunk_size=32768),
+        status=r.status_code,
+        headers=resp_headers,
+    )
+
+
 def extract_tracks(query: str, platform: str = "all", limit: int = 8, public_base: str = ""):
     is_url = bool(URL_REGEX.match(query.strip()))
     target = query.strip()
+    if not is_url and platform != "soundcloud" and public_base:
+        try:
+            flat_items = ytdlp_flat_search(target, limit=limit)
+            if flat_items:
+                fast_tracks = []
+                base = public_base.rstrip("/")
+                for idx, item in enumerate(flat_items):
+                    vid = item["id"]
+                    stream_url = f"{base}/api/stream/{vid}"
+                    if idx == 0:
+                        raw_url = resolve_raw_youtube_stream(vid)
+                        if raw_url:
+                            stream_url = wrap_proxy_if_needed(raw_url, public_base)
+                    item["streamURL"] = stream_url
+                    TRACK_CACHE[vid] = item
+                    fast_tracks.append(item)
+                return False, fast_tracks
+        except Exception as flat_exc:
+            logging.warning("Fast flat search failed, falling back: %s", flat_exc)
+
     if not is_url:
         if platform == "soundcloud":
             target = f"scsearch{limit}:{target}"
@@ -543,32 +660,22 @@ def related():
         return jsonify({"status": "error", "error": str(exc)}), 500
 
 
+@app.route("/api/stream/<video_id>", methods=["GET"])
+def stream_by_id(video_id):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", video_id or ""):
+        return jsonify({"error": "Invalid video ID"}), 400
+    raw_url = resolve_raw_youtube_stream(video_id)
+    if not raw_url:
+        return jsonify({"error": "Could not resolve audio stream"}), 404
+    return stream_proxied_url(raw_url)
+
+
 @app.route("/api/proxy", methods=["GET"])
 def proxy_stream():
     target_url = request.args.get("url", "")
     if not URL_REGEX.match(target_url):
         return jsonify({"error": "Invalid URL"}), 400
-
-    req_headers = {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
-    }
-    if "Range" in request.headers:
-        req_headers["Range"] = request.headers["Range"]
-
-    r = requests.get(target_url, headers=req_headers, stream=True, timeout=25)
-    resp_headers = {
-        "Accept-Ranges": "bytes",
-        "Content-Type": r.headers.get("Content-Type", "audio/mp4"),
-    }
-    for h in ("Content-Length", "Content-Range"):
-        if h in r.headers:
-            resp_headers[h] = r.headers[h]
-
-    return Response(
-        r.iter_content(chunk_size=32768),
-        status=r.status_code,
-        headers=resp_headers,
-    )
+    return stream_proxied_url(target_url)
 
 
 def run_telegram_bot():
