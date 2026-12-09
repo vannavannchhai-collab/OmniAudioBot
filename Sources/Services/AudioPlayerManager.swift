@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import AVFoundation
 import MediaPlayer
 import Combine
@@ -33,7 +34,8 @@ final class AudioPlayerManager: ObservableObject {
         case off, all, one
     }
 
-    private var player: AVPlayer?
+    private let player = AVPlayer()
+    private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var timeObserver: Any?
     private var statusObserver: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
@@ -81,19 +83,40 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    private func beginBgTask() {
+        if bgTaskID == .invalid {
+            bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "OmniAudioNextTrack") { [weak self] in
+                Task { @MainActor in
+                    self?.endBgTask()
+                }
+            }
+        }
+    }
+
+    private func endBgTask() {
+        if bgTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskID)
+            bgTaskID = .invalid
+        }
+    }
+
     private func startStream(track: AudioTrack) {
+        beginBgTask()
         cleanupPlayer()
 
+        try? AVAudioSession.sharedInstance().setActive(true)
         let playbackURL = localFileURL(for: track) ?? URL(string: track.streamURL)
-        guard let url = playbackURL else { return }
+        guard let url = playbackURL else {
+            endBgTask()
+            return
+        }
         isBuffering = true
         currentTime = 0
         duration = track.duration
 
         let item = AVPlayerItem(url: url)
-        let newPlayer = AVPlayer(playerItem: item)
-        newPlayer.automaticallyWaitsToMinimizeStalling = true
-        self.player = newPlayer
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.replaceCurrentItem(with: item)
 
         statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
@@ -105,13 +128,15 @@ final class AudioPlayerManager: ObservableObject {
                     if itemDur.isFinite && itemDur > 0 {
                         self.duration = itemDur
                     }
-                    newPlayer.play()
-                    newPlayer.rate = self.playbackRate
+                    self.player.play()
+                    self.player.rate = self.playbackRate
                     self.isPlaying = true
                     self.updateNowPlayingInfo()
+                    self.endBgTask()
                 case .failed:
                     self.isBuffering = false
                     self.isPlaying = false
+                    self.endBgTask()
                 default:
                     break
                 }
@@ -119,7 +144,7 @@ final class AudioPlayerManager: ObservableObject {
         }
 
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
-        timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor in
                 guard let self else { return }
                 let sec = time.seconds
@@ -142,7 +167,6 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func togglePlayPause() {
-        guard let player else { return }
         if isPlaying {
             player.pause()
             isPlaying = false
@@ -155,7 +179,6 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        guard let player else { return }
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
         player.seek(to: target) { [weak self] _ in
             Task { @MainActor in
@@ -168,7 +191,7 @@ final class AudioPlayerManager: ObservableObject {
     func setRate(_ rate: Float) {
         playbackRate = rate
         if isPlaying {
-            player?.rate = rate
+            player.rate = rate
         }
         updateNowPlayingElapsedTime()
     }
@@ -216,11 +239,12 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func handleTrackEnded() {
+        beginBgTask()
         switch repeatMode {
         case .one:
             seek(to: 0)
-            player?.play()
-            player?.rate = playbackRate
+            player.play()
+            player.rate = playbackRate
             isPlaying = true
         case .all:
             nextTrack()
@@ -261,6 +285,7 @@ final class AudioPlayerManager: ObservableObject {
 
     private func fetchAndPlayRelated() {
         guard let current = currentTrack else { return }
+        beginBgTask()
         isBuffering = true
         Task {
             if let tracks = await requestRelatedTracks(for: current), let nextTrack = tracks.first {
@@ -490,7 +515,7 @@ final class AudioPlayerManager: ObservableObject {
 
     private func cleanupPlayer() {
         if let obs = timeObserver {
-            player?.removeTimeObserver(obs)
+            player.removeTimeObserver(obs)
             timeObserver = nil
         }
         statusObserver?.invalidate()
@@ -499,8 +524,7 @@ final class AudioPlayerManager: ObservableObject {
             NotificationCenter.default.removeObserver(endObs)
             endObserver = nil
         }
-        player?.pause()
-        player = nil
+        player.pause()
     }
 
     private func setupRemoteCommands() {
