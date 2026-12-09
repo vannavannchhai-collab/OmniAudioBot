@@ -11,6 +11,8 @@ final class AudioPlayerManager: ObservableObject {
     @Published var queue: [AudioTrack] = []
     @Published var history: [AudioTrack] = []
     @Published var favorites: [AudioTrack] = []
+    @Published var downloadedTracks: [AudioTrack] = []
+    @Published var downloadingIDs: Set<String> = []
 
     @Published var isPlaying: Bool = false
     @Published var isBuffering: Bool = false
@@ -38,6 +40,7 @@ final class AudioPlayerManager: ObservableObject {
 
     private let historyKey = "omniaudio_history_v1"
     private let favoritesKey = "omniaudio_favorites_v1"
+    private let downloadsKey = "omniaudio_downloads_v1"
 
     private init() {
         setupAudioSession()
@@ -80,7 +83,8 @@ final class AudioPlayerManager: ObservableObject {
     private func startStream(track: AudioTrack) {
         cleanupPlayer()
 
-        guard let url = URL(string: track.streamURL) else { return }
+        let playbackURL = localFileURL(for: track) ?? URL(string: track.streamURL)
+        guard let url = playbackURL else { return }
         isBuffering = true
         currentTime = 0
         duration = track.duration
@@ -352,6 +356,83 @@ final class AudioPlayerManager: ObservableObject {
         if let fData = UserDefaults.standard.data(forKey: favoritesKey),
            let f = try? JSONDecoder().decode([AudioTrack].self, from: fData) {
             favorites = f
+        }
+        if let dData = UserDefaults.standard.data(forKey: downloadsKey),
+           let d = try? JSONDecoder().decode([AudioTrack].self, from: dData) {
+            downloadedTracks = d.filter { localFileURL(for: $0) != nil }
+        }
+    }
+
+    // MARK: - Offline Downloads
+    private var downloadsDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("OmniAudioDownloads", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func safeFileBase(for id: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        return id.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }.reduce("") { $0 + String($1) }
+    }
+
+    func localFileURL(for track: AudioTrack) -> URL? {
+        let base = safeFileBase(for: track.id)
+        for ext in ["m4a", "mp3", "mp4"] {
+            let candidate = downloadsDirectory.appendingPathComponent("\(base).\(ext)")
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    func isDownloaded(_ track: AudioTrack) -> Bool {
+        localFileURL(for: track) != nil
+    }
+
+    func downloadTrack(_ track: AudioTrack) {
+        guard !downloadingIDs.contains(track.id), !isDownloaded(track) else { return }
+        guard let remoteURL = URL(string: track.streamURL) else { return }
+
+        downloadingIDs.insert(track.id)
+        Task {
+            do {
+                var request = URLRequest(url: remoteURL)
+                request.timeoutInterval = 120
+                let (tempURL, response) = try await URLSession.shared.download(for: request)
+                let mime = (response as? HTTPURLResponse)?.mimeType?.lowercased() ?? ""
+                let ext = (mime.contains("mpeg") || track.streamURL.lowercased().contains(".mp3")) ? "mp3" : "m4a"
+                let destURL = downloadsDirectory.appendingPathComponent("\(safeFileBase(for: track.id)).\(ext)")
+                if FileManager.default.fileExists(atPath: destURL.path) {
+                    try? FileManager.default.removeItem(at: destURL)
+                }
+                try FileManager.default.moveItem(at: tempURL, to: destURL)
+
+                if !downloadedTracks.contains(where: { $0.id == track.id }) {
+                    downloadedTracks.insert(track, at: 0)
+                    saveDownloads()
+                }
+            } catch {
+                print("Download error: \(error.localizedDescription)")
+            }
+            downloadingIDs.remove(track.id)
+        }
+    }
+
+    func deleteDownload(_ track: AudioTrack) {
+        if let url = localFileURL(for: track) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        downloadedTracks.removeAll { $0.id == track.id }
+        saveDownloads()
+    }
+
+    private func saveDownloads() {
+        if let data = try? JSONEncoder().encode(downloadedTracks) {
+            UserDefaults.standard.set(data, forKey: downloadsKey)
         }
     }
 
