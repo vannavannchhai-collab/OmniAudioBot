@@ -115,7 +115,8 @@ final class AudioPlayerManager: ObservableObject {
         duration = track.duration
 
         let item = AVPlayerItem(url: url)
-        player.automaticallyWaitsToMinimizeStalling = true
+        item.preferredForwardBufferDuration = 4
+        player.automaticallyWaitsToMinimizeStalling = false
         player.replaceCurrentItem(with: item)
 
         statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
@@ -128,8 +129,7 @@ final class AudioPlayerManager: ObservableObject {
                     if itemDur.isFinite && itemDur > 0 {
                         self.duration = itemDur
                     }
-                    self.player.play()
-                    self.player.rate = self.playbackRate
+                    self.player.playImmediately(atRate: self.playbackRate)
                     self.isPlaying = true
                     self.updateNowPlayingInfo()
                     self.endBgTask()
