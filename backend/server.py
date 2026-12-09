@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import tempfile
 import threading
 import logging
@@ -230,7 +231,6 @@ def invidious_fetch_video(video_id: str):
 
 def pick_best_audio_url(entry: dict):
     formats = entry.get("formats") or []
-    # 1. Audio-only m4a/mp4
     m4a_audio = [
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none")
@@ -239,7 +239,6 @@ def pick_best_audio_url(entry: dict):
     ]
     if m4a_audio:
         return m4a_audio[-1]["url"]
-    # 2. Any audio-only
     any_audio = [
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none")
@@ -247,14 +246,12 @@ def pick_best_audio_url(entry: dict):
     ]
     if any_audio:
         return any_audio[-1]["url"]
-    # 3. Any muxed / HLS format with audio (playable by iOS AVPlayer)
     muxed = [
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none")
     ]
     if muxed:
         return muxed[-1]["url"]
-    # 4. Fallback to any non-storyboard format URL
     non_sb = [
         f for f in formats
         if f.get("url") and "storyboard" not in (f.get("format_id") or "").lower()
@@ -275,7 +272,6 @@ def ytdlp_extract(target: str, original_query: str, clients=None):
         "noplaylist": True,
         "nocheckcertificate": True,
         "geo_bypass": True,
-        "ignore_no_formats_error": True,
     }
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
@@ -357,7 +353,6 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8, public_bas
     tracks = []
     yt_err = None
 
-    # Try web_safari/tv_embedded/mweb first (works with cookies & iOS AVPlayer), then default/android
     client_attempts = [
         ["web_safari", "tv_embedded", "mweb"],
         ["android_vr", "android", "ios"],
@@ -411,7 +406,30 @@ def health():
         "status": "ok",
         "service": "OmniAudio Bot Backend",
         "cookies_loaded": bool(os.getenv("YOUTUBE_COOKIES", "").strip()),
+        "node_installed": bool(shutil.which("node")),
+        "ffmpeg_installed": bool(shutil.which("ffmpeg")),
+        "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
     })
+
+
+@app.route("/api/debug", methods=["GET"])
+def debug_resolve():
+    q = (request.args.get("q") or "https://youtu.be/ViN56jSwtfU").strip()
+    report = {
+        "query": q,
+        "cookies_loaded": bool(os.getenv("YOUTUBE_COOKIES", "").strip()),
+        "node_installed": bool(shutil.which("node")),
+        "ffmpeg_installed": bool(shutil.which("ffmpeg")),
+        "yt_dlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
+        "attempts": [],
+    }
+    for clients in [["web_safari", "tv_embedded"], ["android_vr", "ios"], None]:
+        try:
+            res = ytdlp_extract(q, q, clients=clients)
+            report["attempts"].append({"clients": clients, "count": len(res), "titles": [t["title"] for t in res]})
+        except Exception as exc:
+            report["attempts"].append({"clients": clients, "error": str(exc)})
+    return jsonify(report)
 
 
 @app.route("/api/resolve", methods=["GET"])
@@ -423,6 +441,8 @@ def resolve():
 
     try:
         is_url, tracks = extract_tracks(q, platform=platform, public_base=get_public_base())
+        if not tracks:
+            return jsonify({"status": "error", "error": "No playable audio stream found for this link/query"}), 404
         return jsonify({
             "status": "ok",
             "query_type": "url" if is_url else "search",
