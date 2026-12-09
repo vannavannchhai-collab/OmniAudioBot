@@ -17,16 +17,13 @@ TRACK_CACHE = {}
 
 PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks",
-    "https://pipedapi.tokhmi.xyz",
     "https://pipedapi.moomoo.me",
-    "https://api.piped.yt",
 ]
 
 INVIDIOUS_INSTANCES = [
     "https://inv.nadeko.net",
     "https://invidious.nerdvpn.de",
     "https://yt.artemislena.eu",
-    "https://invidious.privacyredirect.com",
 ]
 
 
@@ -104,6 +101,35 @@ def youtube_oembed_title(url: str):
     except Exception as exc:
         logging.warning("oEmbed failed: %s", exc)
     return None, None
+
+
+def pytubefix_fetch_video(url: str):
+    """Fallback using pytubefix pure-Python YouTube extractor."""
+    try:
+        from pytubefix import YouTube
+        for client in ("IOS", "ANDROID", "WEB"):
+            try:
+                yt = YouTube(url, client=client)
+                stream = yt.streams.get_audio_only() or yt.streams.filter(progressive=True).first()
+                if stream and stream.url:
+                    vid = yt.video_id or extract_youtube_id(url) or str(abs(hash(url)))
+                    track = {
+                        "id": vid,
+                        "title": yt.title or "YouTube Audio",
+                        "artist": yt.author or "YouTube",
+                        "platform": "YouTube",
+                        "duration": float(yt.length or 0),
+                        "thumbnailURL": yt.thumbnail_url,
+                        "streamURL": stream.url,
+                        "webpageURL": url,
+                    }
+                    TRACK_CACHE[vid] = track
+                    return [track]
+            except Exception as inner_exc:
+                logging.warning("pytubefix (%s) failed: %s", client, inner_exc)
+    except ImportError:
+        pass
+    return []
 
 
 def innertube_fetch_video(video_id: str):
@@ -371,7 +397,12 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8, public_bas
         if is_url:
             vid = extract_youtube_id(query)
             if vid:
-                tracks = innertube_fetch_video(vid) or piped_fetch_video(vid) or invidious_fetch_video(vid)
+                tracks = (
+                    pytubefix_fetch_video(query)
+                    or innertube_fetch_video(vid)
+                    or piped_fetch_video(vid)
+                    or invidious_fetch_video(vid)
+                )
                 if not tracks:
                     clean_title, author = youtube_oembed_title(query)
                     for candidate in [clean_title, f"{clean_title} {author}".strip() if clean_title and author else None]:
@@ -380,7 +411,7 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8, public_bas
                             if tracks:
                                 break
         else:
-            tracks = piped_search(query, limit=min(limit, 5)) or soundcloud_search(query, limit=min(limit, 5))
+            tracks = soundcloud_search(query, limit=min(limit, 5)) or piped_search(query, limit=min(limit, 5))
 
     if not tracks and yt_err:
         raise yt_err
@@ -541,7 +572,7 @@ def run_telegram_bot():
             )
 
         async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (web_safari + Proxy Range + SoundCloud)!")
+            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (yt-dlp + pytubefix + Proxy Range + SoundCloud)!")
 
         async def send_single_track(msg, query: str, platform: str = "all"):
             _, tracks = extract_tracks(query, platform=platform, limit=1)
