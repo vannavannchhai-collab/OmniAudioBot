@@ -40,8 +40,15 @@ struct FullPlayerView: View {
                                             .foregroundColor(AppTheme.neonCyan)
                                     }
                                 } else if player.downloadingIDs.contains(track.id) {
-                                    ProgressView()
-                                        .tint(AppTheme.neonCyan)
+                                    let pct = Int((player.downloadProgress[track.id] ?? 0) * 100)
+                                    HStack(spacing: 4) {
+                                        ProgressView()
+                                            .tint(AppTheme.neonCyan)
+                                            .scaleEffect(0.8)
+                                        Text("\(pct)%")
+                                            .font(.caption2.monospacedDigit().weight(.bold))
+                                            .foregroundColor(AppTheme.neonCyan)
+                                    }
                                 } else {
                                     Button {
                                         player.downloadTrack(track)
