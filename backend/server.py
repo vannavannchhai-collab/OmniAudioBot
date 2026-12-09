@@ -503,7 +503,7 @@ def related():
     public_base = get_public_base()
     tracks = []
     try:
-        # 1. If exclude_id looks like a YouTube video ID, try YouTube Radio Mix (RD<id>) like Jockie Music
+        # 1. Try YouTube Radio Mix (RD<id>) up to 3 tracks
         if re.fullmatch(r"[A-Za-z0-9_-]{11}", exclude_id):
             try:
                 mix_url = f"https://www.youtube.com/watch?v={exclude_id}&list=RD{exclude_id}"
@@ -511,7 +511,7 @@ def related():
                     "quiet": True,
                     "no_warnings": True,
                     "extract_flat": "in_playlist",
-                    "playlistend": 8,
+                    "playlistend": 25,
                     "nocheckcertificate": True,
                 }
                 cookie_file = get_cookiefile()
@@ -525,15 +525,17 @@ def related():
                             _, resolved = extract_tracks(f"https://www.youtube.com/watch?v={vid}", platform="youtube", limit=1, public_base=public_base)
                             if resolved:
                                 tracks.extend(resolved)
-                                break
+                                excluded.add(vid)
+                                if len(tracks) >= 3:
+                                    break
             except Exception as mix_exc:
                 logging.warning("YouTube Mix fallback failed: %s", mix_exc)
 
-        # 2. Fallback to smart search (YouTube / SoundCloud)
+        # 2. Fallback to smart search (YouTube / SoundCloud) returning up to 4 tracks
         if not tracks:
             clean_q = clean_search_title(q) or q
             _, found = extract_tracks(clean_q, platform="all", limit=6, public_base=public_base)
-            tracks = [t for t in found if t["id"] not in excluded] or found
+            tracks = [t for t in found if t["id"] not in excluded][:4] or found[:4]
 
         return jsonify({"status": "ok", "tracks": tracks})
     except Exception as exc:
