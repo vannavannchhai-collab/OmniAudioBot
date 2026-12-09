@@ -2,6 +2,7 @@ import os
 import re
 import threading
 import logging
+from urllib.parse import urlparse, parse_qs, quote_plus
 from flask import Flask, request, jsonify, Response
 import yt_dlp
 import requests
@@ -11,6 +12,13 @@ app = Flask(__name__)
 
 URL_REGEX = re.compile(r"^https?://", re.IGNORECASE)
 TRACK_CACHE = {}
+
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.tokhmi.xyz",
+    "https://pipedapi.moomoo.me",
+    "https://api.piped.yt",
+]
 
 
 def detect_platform(url_or_extractor: str) -> str:
@@ -28,6 +36,81 @@ def detect_platform(url_or_extractor: str) -> str:
     return "Direct"
 
 
+def extract_youtube_id(url: str):
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if "youtu.be" in host:
+        vid = parsed.path.strip("/").split("/")[0]
+        return vid or None
+    if "youtube.com" in host:
+        if parsed.path.startswith("/shorts/") or parsed.path.startswith("/live/"):
+            parts = [p for p in parsed.path.split("/") if p]
+            return parts[1] if len(parts) > 1 else None
+        qs = parse_qs(parsed.query)
+        return qs.get("v", [None])[0]
+    return None
+
+
+def piped_fetch_video(video_id: str):
+    for base in PIPED_INSTANCES:
+        try:
+            r = requests.get(f"{base}/streams/{video_id}", timeout=10)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            audio_streams = data.get("audioStreams") or []
+            if not audio_streams:
+                continue
+            # Prefer m4a/mp4 for native iOS AVPlayer compatibility
+            m4a = [s for s in audio_streams if "mp4" in (s.get("mimeType") or "").lower() or "m4a" in (s.get("format") or "").lower()]
+            chosen = (m4a or audio_streams)[-1]
+            stream_url = chosen.get("url")
+            if not stream_url:
+                continue
+            track = {
+                "id": video_id,
+                "title": data.get("title") or "YouTube Audio",
+                "artist": data.get("uploader") or "YouTube",
+                "platform": "YouTube",
+                "duration": float(data.get("duration") or 0),
+                "thumbnailURL": data.get("thumbnailUrl"),
+                "streamURL": stream_url,
+                "webpageURL": f"https://www.youtube.com/watch?v={video_id}",
+            }
+            TRACK_CACHE[video_id] = track
+            return [track]
+        except Exception as exc:
+            logging.warning("Piped instance %s failed: %s", base, exc)
+    return []
+
+
+def piped_search(query: str, limit: int = 6):
+    for base in PIPED_INSTANCES:
+        try:
+            r = requests.get(f"{base}/search?q={quote_plus(query)}&filter=music_songs", timeout=10)
+            if r.status_code != 200:
+                r = requests.get(f"{base}/search?q={quote_plus(query)}&filter=videos", timeout=10)
+            if r.status_code != 200:
+                continue
+            items = (r.json() or {}).get("items") or []
+            tracks = []
+            for item in items[:limit]:
+                url_part = item.get("url") or ""
+                vid = url_part.split("v=")[-1].split("&")[0] if "v=" in url_part else ""
+                if not vid:
+                    continue
+                resolved = piped_fetch_video(vid)
+                if resolved:
+                    tracks.extend(resolved)
+                if len(tracks) >= limit:
+                    break
+            if tracks:
+                return tracks
+        except Exception as exc:
+            logging.warning("Piped search %s failed: %s", base, exc)
+    return []
+
+
 def extract_tracks(query: str, platform: str = "all", limit: int = 8):
     is_url = bool(URL_REGEX.match(query.strip()))
     ydl_opts = {
@@ -37,6 +120,13 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8):
         "skip_download": True,
         "extract_flat": False,
         "noplaylist": True,
+        "nocheckcertificate": True,
+        "geo_bypass": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "ios", "tv_embedded", "web_embedded"],
+            }
+        },
     }
 
     target = query.strip()
@@ -47,37 +137,54 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8):
             target = f"ytsearch{limit}:{target}"
 
     tracks = []
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(target, download=False)
-        entries = info.get("entries") if isinstance(info, dict) and "entries" in info else [info]
+    yt_err = None
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+            entries = info.get("entries") if isinstance(info, dict) and "entries" in info else [info]
 
-        for entry in entries:
-            if not entry:
-                continue
-            stream_url = entry.get("url")
-            if not stream_url and entry.get("formats"):
-                audio_formats = [
-                    f for f in entry["formats"]
-                    if f.get("acodec") != "none" and f.get("url")
-                ]
-                if audio_formats:
-                    stream_url = audio_formats[-1]["url"]
-            if not stream_url:
-                continue
+            for entry in entries:
+                if not entry:
+                    continue
+                stream_url = entry.get("url")
+                if not stream_url and entry.get("formats"):
+                    audio_formats = [
+                        f for f in entry["formats"]
+                        if f.get("acodec") != "none" and f.get("url")
+                    ]
+                    if audio_formats:
+                        stream_url = audio_formats[-1]["url"]
+                if not stream_url:
+                    continue
 
-            track_id = str(entry.get("id") or abs(hash(stream_url)))
-            track = {
-                "id": track_id,
-                "title": entry.get("title") or "Unknown Audio",
-                "artist": entry.get("uploader") or entry.get("channel") or "Unknown Artist",
-                "platform": detect_platform(entry.get("extractor") or entry.get("webpage_url") or query),
-                "duration": float(entry.get("duration") or 0),
-                "thumbnailURL": entry.get("thumbnail"),
-                "streamURL": stream_url,
-                "webpageURL": entry.get("webpage_url") or query,
-            }
-            TRACK_CACHE[track_id] = track
-            tracks.append(track)
+                track_id = str(entry.get("id") or abs(hash(stream_url)))
+                track = {
+                    "id": track_id,
+                    "title": entry.get("title") or "Unknown Audio",
+                    "artist": entry.get("uploader") or entry.get("channel") or "Unknown Artist",
+                    "platform": detect_platform(entry.get("extractor") or entry.get("webpage_url") or query),
+                    "duration": float(entry.get("duration") or 0),
+                    "thumbnailURL": entry.get("thumbnail"),
+                    "streamURL": stream_url,
+                    "webpageURL": entry.get("webpage_url") or query,
+                }
+                TRACK_CACHE[track_id] = track
+                tracks.append(track)
+    except Exception as exc:
+        yt_err = exc
+        logging.warning("yt-dlp failed (%s), trying fallback...", exc)
+
+    # Fallback to Piped for YouTube URLs or search when Render IP is blocked by YouTube
+    if not tracks:
+        if is_url:
+            vid = extract_youtube_id(query)
+            if vid:
+                tracks = piped_fetch_video(vid)
+        else:
+            tracks = piped_search(query, limit=min(limit, 5))
+
+    if not tracks and yt_err:
+        raise yt_err
 
     return is_url, tracks
 
@@ -106,7 +213,6 @@ def resolve():
         return jsonify({"status": "error", "error": str(exc)}), 500
 
 
-
 @app.route("/api/related", methods=["GET"])
 def related():
     q = (request.args.get("q") or "").strip()
@@ -120,6 +226,7 @@ def related():
     except Exception as exc:
         logging.exception("Related failed")
         return jsonify({"status": "error", "error": str(exc)}), 500
+
 
 @app.route("/api/proxy", methods=["GET"])
 def proxy_stream():
@@ -178,7 +285,7 @@ def run_telegram_bot():
             )
 
         async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (yt-dlp ready)!")
+            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (yt-dlp + Piped fallback ready)!")
 
         async def send_single_track(msg, query: str, platform: str = "all"):
             _, tracks = extract_tracks(query, platform=platform, limit=1)
