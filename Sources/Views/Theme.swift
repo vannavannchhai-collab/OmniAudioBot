@@ -58,3 +58,32 @@ struct EqualizerBarsView: View {
         }
     }
 }
+
+
+struct AppBackgroundView: View {
+    var body: some View {
+        Image("AppBackground")
+            .resizable()
+            .aspectRatio(contentMode: .fill)
+            .frame(
+                minWidth: 0,
+                maxWidth: .infinity,
+                minHeight: 0,
+                maxHeight: .infinity,
+                alignment: .leading
+            )
+            .overlay(
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.48),
+                        Color(hex: "090B10").opacity(0.66),
+                        Color(hex: "090B10").opacity(0.84)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .clipped()
+            .ignoresSafeArea(.all)
+    }
+}
