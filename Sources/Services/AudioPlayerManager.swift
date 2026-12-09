@@ -65,6 +65,7 @@ final class AudioPlayerManager: ObservableObject {
         currentTrack = track
         addToHistory(track)
         startStream(track: track)
+        prefetchAutoplayIfNeeded()
     }
 
     func addToQueue(_ track: AudioTrack) {
@@ -230,35 +231,62 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    private var isPrefetchingAutoplay = false
+
+    private func prefetchAutoplayIfNeeded() {
+        guard isAutoplayEnabled, let current = currentTrack else { return }
+        // Keep at least 2 upcoming tracks buffered ahead in Queue for unlimited continuous play
+        if let idx = queue.firstIndex(where: { $0.id == current.id }), (queue.count - 1 - idx) >= 2 {
+            return
+        }
+        guard !isPrefetchingAutoplay else { return }
+        isPrefetchingAutoplay = true
+
+        Task {
+            defer { self.isPrefetchingAutoplay = false }
+            if let tracks = await requestRelatedTracks(for: current) {
+                for nextTrack in tracks.prefix(4) {
+                    if !self.queue.contains(where: { $0.id == nextTrack.id }) {
+                        self.queue.append(nextTrack)
+                    }
+                }
+            }
+        }
+    }
+
     private func fetchAndPlayRelated() {
         guard let current = currentTrack else { return }
-        let baseURL = (UserDefaults.standard.string(forKey: "omniaudio_backend_url") ?? "https://your-render-app.onrender.com")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        guard var components = URLComponents(string: "\(baseURL)/api/related") else { return }
-        components.queryItems = [
-            URLQueryItem(name: "q", value: "\(current.title) \(current.artist)"),
-            URLQueryItem(name: "exclude_id", value: current.id)
-        ]
-        guard let url = components.url else { return }
-
         isBuffering = true
         Task {
-            do {
-                let (data, _) = try await URLSession.shared.data(from: url)
-                let decoded = try JSONDecoder().decode(ResolveResponse.self, from: data)
-                if let nextTrack = decoded.tracks?.first(where: { t in
-                    !self.history.prefix(10).contains(where: { $0.id == t.id })
-                }) ?? decoded.tracks?.first {
-                    self.queue.append(nextTrack)
-                    self.play(track: nextTrack, inList: self.queue)
-                } else {
-                    self.isBuffering = false
-                    self.isPlaying = false
-                }
-            } catch {
+            if let tracks = await requestRelatedTracks(for: current), let nextTrack = tracks.first {
+                self.queue.append(nextTrack)
+                self.play(track: nextTrack, inList: self.queue)
+            } else {
                 self.isBuffering = false
                 self.isPlaying = false
             }
+        }
+    }
+
+    private func requestRelatedTracks(for current: AudioTrack) async -> [AudioTrack]? {
+        let baseURL = (UserDefaults.standard.string(forKey: "omniaudio_backend_url") ?? "https://your-render-app.onrender.com")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard var components = URLComponents(string: "\(baseURL)/api/related") else { return nil }
+        let recentIds = (history.prefix(15).map { $0.id } + queue.map { $0.id }).joined(separator: ",")
+        components.queryItems = [
+            URLQueryItem(name: "q", value: "\(current.title) \(current.artist)"),
+            URLQueryItem(name: "exclude_id", value: current.id),
+            URLQueryItem(name: "exclude_ids", value: recentIds)
+        ]
+        guard let url = components.url else { return nil }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let decoded = try JSONDecoder().decode(ResolveResponse.self, from: data)
+            let existing = Set(self.history.prefix(15).map { $0.id } + self.queue.map { $0.id })
+            let fresh = (decoded.tracks ?? []).filter { !existing.contains($0.id) }
+            return fresh.isEmpty ? decoded.tracks : fresh
+        } catch {
+            return nil
         }
     }
 
@@ -301,8 +329,8 @@ final class AudioPlayerManager: ObservableObject {
     private func addToHistory(_ track: AudioTrack) {
         history.removeAll(where: { $0.id == track.id })
         history.insert(track, at: 0)
-        if history.count > 50 {
-            history = Array(history.prefix(50))
+        if history.count > 500 {
+            history = Array(history.prefix(500))
         }
         saveLocalData()
     }
