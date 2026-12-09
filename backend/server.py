@@ -1,5 +1,6 @@
 import os
 import re
+import tempfile
 import threading
 import logging
 from urllib.parse import urlparse, parse_qs, quote_plus
@@ -19,6 +20,23 @@ PIPED_INSTANCES = [
     "https://pipedapi.moomoo.me",
     "https://api.piped.yt",
 ]
+
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yt.artemislena.eu",
+    "https://invidious.privacyredirect.com",
+]
+
+
+def get_cookiefile():
+    raw_cookies = os.getenv("YOUTUBE_COOKIES", "").strip()
+    if not raw_cookies:
+        return None
+    cookie_path = os.path.join(tempfile.gettempdir(), "yt_cookies.txt")
+    with open(cookie_path, "w", encoding="utf-8") as f:
+        f.write(raw_cookies)
+    return cookie_path
 
 
 def detect_platform(url_or_extractor: str) -> str:
@@ -51,17 +69,73 @@ def extract_youtube_id(url: str):
     return None
 
 
+def innertube_fetch_video(video_id: str):
+    """Direct YouTube InnerTube IOS client fallback."""
+    try:
+        endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+        payload = {
+            "videoId": video_id,
+            "context": {
+                "client": {
+                    "clientName": "IOS",
+                    "clientVersion": "19.45.4",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.0.0.22A3354",
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_0 like Mac OS X)",
+        }
+        r = requests.post(endpoint, json=payload, headers=headers, timeout=12)
+        if r.status_code != 200:
+            return []
+        data = r.json()
+        streaming = data.get("streamingData") or {}
+        formats = streaming.get("adaptiveFormats") or streaming.get("formats") or []
+        audio_formats = [
+            f for f in formats
+            if "audio" in (f.get("mimeType") or "").lower() and f.get("url")
+        ]
+        if not audio_formats:
+            return []
+        m4a = [f for f in audio_formats if "mp4" in (f.get("mimeType") or "").lower()]
+        chosen = (m4a or audio_formats)[-1]
+        details = data.get("videoDetails") or {}
+        thumbs = ((details.get("thumbnail") or {}).get("thumbnails")) or []
+        thumb_url = thumbs[-1].get("url") if thumbs else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+        track = {
+            "id": video_id,
+            "title": details.get("title") or "YouTube Audio",
+            "artist": details.get("author") or "YouTube",
+            "platform": "YouTube",
+            "duration": float(details.get("lengthSeconds") or 0),
+            "thumbnailURL": thumb_url,
+            "streamURL": chosen["url"],
+            "webpageURL": f"https://www.youtube.com/watch?v={video_id}",
+        }
+        TRACK_CACHE[video_id] = track
+        return [track]
+    except Exception as exc:
+        logging.warning("InnerTube fallback failed: %s", exc)
+        return []
+
+
 def piped_fetch_video(video_id: str):
     for base in PIPED_INSTANCES:
         try:
-            r = requests.get(f"{base}/streams/{video_id}", timeout=10)
+            r = requests.get(f"{base}/streams/{video_id}", timeout=8)
             if r.status_code != 200:
                 continue
             data = r.json()
             audio_streams = data.get("audioStreams") or []
             if not audio_streams:
                 continue
-            # Prefer m4a/mp4 for native iOS AVPlayer compatibility
             m4a = [s for s in audio_streams if "mp4" in (s.get("mimeType") or "").lower() or "m4a" in (s.get("format") or "").lower()]
             chosen = (m4a or audio_streams)[-1]
             stream_url = chosen.get("url")
@@ -84,12 +158,47 @@ def piped_fetch_video(video_id: str):
     return []
 
 
+def invidious_fetch_video(video_id: str):
+    for base in INVIDIOUS_INSTANCES:
+        try:
+            r = requests.get(f"{base}/api/v1/videos/{video_id}", timeout=8)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            adaptive = data.get("adaptiveFormats") or []
+            audio_formats = [
+                f for f in adaptive
+                if "audio" in (f.get("type") or "").lower() and f.get("url")
+            ]
+            if not audio_formats:
+                continue
+            m4a = [f for f in audio_formats if "mp4" in (f.get("type") or "").lower()]
+            chosen = (m4a or audio_formats)[-1]
+            thumbs = data.get("videoThumbnails") or []
+            thumb_url = thumbs[0].get("url") if thumbs else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+            track = {
+                "id": video_id,
+                "title": data.get("title") or "YouTube Audio",
+                "artist": data.get("author") or "YouTube",
+                "platform": "YouTube",
+                "duration": float(data.get("lengthSeconds") or 0),
+                "thumbnailURL": thumb_url,
+                "streamURL": chosen["url"],
+                "webpageURL": f"https://www.youtube.com/watch?v={video_id}",
+            }
+            TRACK_CACHE[video_id] = track
+            return [track]
+        except Exception as exc:
+            logging.warning("Invidious instance %s failed: %s", base, exc)
+    return []
+
+
 def piped_search(query: str, limit: int = 6):
     for base in PIPED_INSTANCES:
         try:
-            r = requests.get(f"{base}/search?q={quote_plus(query)}&filter=music_songs", timeout=10)
+            r = requests.get(f"{base}/search?q={quote_plus(query)}&filter=music_songs", timeout=8)
             if r.status_code != 200:
-                r = requests.get(f"{base}/search?q={quote_plus(query)}&filter=videos", timeout=10)
+                r = requests.get(f"{base}/search?q={quote_plus(query)}&filter=videos", timeout=8)
             if r.status_code != 200:
                 continue
             items = (r.json() or {}).get("items") or []
@@ -99,7 +208,7 @@ def piped_search(query: str, limit: int = 6):
                 vid = url_part.split("v=")[-1].split("&")[0] if "v=" in url_part else ""
                 if not vid:
                     continue
-                resolved = piped_fetch_video(vid)
+                resolved = piped_fetch_video(vid) or innertube_fetch_video(vid)
                 if resolved:
                     tracks.extend(resolved)
                 if len(tracks) >= limit:
@@ -128,6 +237,9 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8):
             }
         },
     }
+    cookie_file = get_cookiefile()
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
 
     target = query.strip()
     if not is_url:
@@ -172,14 +284,13 @@ def extract_tracks(query: str, platform: str = "all", limit: int = 8):
                 tracks.append(track)
     except Exception as exc:
         yt_err = exc
-        logging.warning("yt-dlp failed (%s), trying fallback...", exc)
+        logging.warning("yt-dlp failed (%s), trying fallbacks...", exc)
 
-    # Fallback to Piped for YouTube URLs or search when Render IP is blocked by YouTube
     if not tracks:
         if is_url:
             vid = extract_youtube_id(query)
             if vid:
-                tracks = piped_fetch_video(vid)
+                tracks = innertube_fetch_video(vid) or piped_fetch_video(vid) or invidious_fetch_video(vid)
         else:
             tracks = piped_search(query, limit=min(limit, 5))
 
@@ -268,24 +379,24 @@ def run_telegram_bot():
 
         async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
-                "សួស្តី! 🎵 ខ្ញុំជា **OmniAudio Bot**\n"
+                "សួស្តី! 🎵 ខ្ញុំជា **OmniAudio Bot**\\n"
                 "ផ្ញើចំណងជើងបទ ឬ Paste លីងពី YouTube, TikTok, Facebook, SoundCloud, Instagram មក ឬប្រើ /help ដើម្បីមើល Command។",
                 parse_mode="Markdown",
             )
 
         async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
-                "🤖 *OmniAudio Bot Commands*\n\n"
-                "• `/play <ចំណងជើង ឬ លីង>` — ទាញយក Audio ភ្លាមៗ\n"
-                "• `/search <ចំណងជើង>` — ស្វែងរក 5 បទដើម្បីជ្រើសរើស\n"
-                "• `/sc <ចំណងជើង>` — ស្វែងរកលើ SoundCloud\n"
-                "• `/status` — ពិនិត្យស្ថានភាព Server\n"
+                "🤖 *OmniAudio Bot Commands*\\n\\n"
+                "• `/play <ចំណងជើង ឬ លីង>` — ទាញយក Audio ភ្លាមៗ\\n"
+                "• `/search <ចំណងជើង>` — ស្វែងរក 5 បទដើម្បីជ្រើសរើស\\n"
+                "• `/sc <ចំណងជើង>` — ស្វែងរកលើ SoundCloud\\n"
+                "• `/status` — ពិនិត្យស្ថានភាព Server\\n"
                 "• ឬផ្ញើចំណងជើង / លីងដោយផ្ទាល់!",
                 parse_mode="Markdown",
             )
 
         async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (yt-dlp + Piped fallback ready)!")
+            await update.message.reply_text("🟢 OmniAudio Backend កំពុងដំណើរការធម្មតា (yt-dlp + InnerTube + Piped/Invidious ready)!")
 
         async def send_single_track(msg, query: str, platform: str = "all"):
             _, tracks = extract_tracks(query, platform=platform, limit=1)
@@ -294,7 +405,7 @@ def run_telegram_bot():
                 return
             t = tracks[0]
             await msg.edit_text(
-                f"🎵 *{t['title']}*\n👤 {t['artist']}\n🌐 Platform: {t['platform']}\n🔗 [ស្តាប់ / ទាញយក Audio]({t['streamURL']})",
+                f"🎵 *{t['title']}*\\n👤 {t['artist']}\\n🌐 Platform: {t['platform']}\\n🔗 [ស្តាប់ / ទាញយក Audio]({t['streamURL']})",
                 parse_mode="Markdown",
             )
 
@@ -352,7 +463,7 @@ def run_telegram_bot():
                 await query.edit_message_text("⚠️ ទិន្នន័យផុតកំណត់ សូមស្វែងរកម្តងទៀត។")
                 return
             await query.edit_message_text(
-                f"🎵 *{t['title']}*\n👤 {t['artist']}\n🌐 Platform: {t['platform']}\n🔗 [ស្តាប់ / ទាញយក Audio]({t['streamURL']})",
+                f"🎵 *{t['title']}*\\n👤 {t['artist']}\\n🌐 Platform: {t['platform']}\\n🔗 [ស្តាប់ / ទាញយក Audio]({t['streamURL']})",
                 parse_mode="Markdown",
             )
 
