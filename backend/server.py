@@ -2,11 +2,12 @@ import os
 import time
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import logging
 from urllib.parse import urlparse, parse_qs, quote_plus, quote
-from flask import Flask, request, jsonify, Response
+from flask import Flask, request, jsonify, Response, send_file
 import yt_dlp
 import requests
 
@@ -258,6 +259,16 @@ def invidious_fetch_video(video_id: str):
 
 def pick_best_audio_url(entry: dict):
     formats = entry.get("formats") or []
+    direct_m4a = [
+        f for f in formats
+        if f.get("url") and f.get("acodec") not in (None, "none")
+        and f.get("vcodec") in (None, "none")
+        and (f.get("ext") == "m4a" or "mp4" in (f.get("ext") or ""))
+        and "m3u8" not in (f.get("protocol") or "").lower()
+        and "m3u8" not in (f.get("url") or "").lower()
+    ]
+    if direct_m4a:
+        return direct_m4a[-1]["url"]
     m4a_audio = [
         f for f in formats
         if f.get("url") and f.get("acodec") not in (None, "none")
@@ -677,6 +688,22 @@ def related():
         return jsonify({"status": "error", "error": str(exc)}), 500
 
 
+def remux_to_m4a_file(raw_url: str, video_id: str) -> str:
+    out_path = os.path.join(tempfile.gettempdir(), f"omniaudio_{video_id}.m4a")
+    if os.path.exists(out_path) and os.path.getsize(out_path) > 20000:
+        return out_path
+    cmd = [
+        "ffmpeg", "-y",
+        "-user_agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)",
+        "-i", raw_url,
+        "-vn", "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        out_path,
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    return out_path
+
+
 @app.route("/api/stream/<video_id>", methods=["GET"])
 def stream_by_id(video_id):
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", video_id or ""):
@@ -685,6 +712,17 @@ def stream_by_id(video_id):
     raw_url = resolve_raw_youtube_stream(video_id)
     if not raw_url:
         return jsonify({"error": "Could not resolve audio stream"}), 404
+
+    if as_download:
+        low = raw_url.lower()
+        needs_ffmpeg = ("m3u8" in low) or (".webm" in low) or ("mime=audio%2fwebm" in low) or ("mime=audio/webm" in low)
+        if needs_ffmpeg and shutil.which("ffmpeg"):
+            try:
+                m4a_path = remux_to_m4a_file(raw_url, video_id)
+                return send_file(m4a_path, mimetype="audio/mp4", as_attachment=True, download_name=f"{video_id}.m4a")
+            except Exception as exc:
+                logging.warning("ffmpeg remux failed for %s: %s", video_id, exc)
+
     resp = stream_proxied_url(raw_url, as_download=as_download)
     if resp is None:
         STREAM_URL_CACHE.pop(video_id, None)
