@@ -13,50 +13,59 @@ struct TrackRowView: View {
         HStack(spacing: 12) {
             Button(action: onTap) {
                 HStack(spacing: 12) {
-                AsyncImage(url: URL(string: track.thumbnailURL ?? "")) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        ZStack {
-                            AppTheme.bgSecondary
-                            Image(systemName: "music.note")
-                                .foregroundColor(AppTheme.neonCyan)
+                    ZStack {
+                        AsyncImage(url: URL(string: track.thumbnailURL ?? "")) { phase in
+                            switch phase {
+                            case .success(let image):
+                                image.resizable().scaledToFill()
+                            default:
+                                ZStack {
+                                    AppTheme.bgSecondary
+                                    Image(systemName: "music.note")
+                                        .foregroundColor(AppTheme.neonCyan)
+                                }
+                            }
+                        }
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        if isCurrent && player.isPlaying {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.black.opacity(0.45))
+                                .frame(width: 56, height: 56)
+                            EqualizerBarsView(isAnimating: true)
                         }
                     }
-                }
-                .frame(width: 54, height: 54)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(track.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(isCurrent ? AppTheme.neonCyan : .white)
-                        .lineLimit(1)
-
-                    HStack(spacing: 6) {
-                        Text(track.platform.uppercased())
-                            .font(.system(size: 9, weight: .bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(AppTheme.neonViolet.opacity(0.25))
-                            .foregroundColor(AppTheme.neonCyan)
-                            .clipShape(Capsule())
-
-                        if player.isDownloaded(track) {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.caption2)
-                                .foregroundColor(AppTheme.neonCyan)
-                        }
-
-                        Text(track.artist)
-                            .font(.caption)
-                            .foregroundColor(AppTheme.textSecondary)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(track.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(isCurrent ? AppTheme.neonCyan : .white)
                             .lineLimit(1)
-                    }
-                }
 
-                Spacer()
+                        HStack(spacing: 6) {
+                            Text(track.platform.uppercased())
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(AppTheme.neonViolet.opacity(0.28))
+                                .foregroundColor(AppTheme.neonCyan)
+                                .clipShape(Capsule())
+
+                            if player.isDownloaded(track) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundColor(AppTheme.neonCyan)
+                            }
+
+                            Text(track.artist)
+                                .font(.caption)
+                                .foregroundColor(AppTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
 
                     if player.downloadingIDs.contains(track.id) {
                         let pct = Int((player.downloadProgress[track.id] ?? 0) * 100)
@@ -68,8 +77,10 @@ struct TrackRowView: View {
                                 .font(.caption2.monospacedDigit().weight(.bold))
                                 .foregroundColor(AppTheme.neonCyan)
                         }
-                    } else if isCurrent && player.isPlaying {
-                        EqualizerBarsView(isAnimating: true)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(AppTheme.neonCyan.opacity(0.14))
+                        .clipShape(Capsule())
                     } else {
                         Text(track.formattedDuration)
                             .font(.caption2.monospacedDigit())
@@ -81,48 +92,50 @@ struct TrackRowView: View {
             .buttonStyle(.plain)
 
             Menu {
-                    Button {
-                        player.addToQueue(track)
+                Button {
+                    player.addToQueue(track)
+                } label: {
+                    Label("Add to Queue", systemImage: "text.badge.plus")
+                }
+
+                Button {
+                    player.toggleFavorite(track)
+                } label: {
+                    Label(
+                        player.isFavorite(track) ? "Remove Favorite" : "Favorite",
+                        systemImage: player.isFavorite(track) ? "heart.slash" : "heart"
+                    )
+                }
+
+                if let localURL = player.localFileURL(for: track) {
+                    ShareLink(item: localURL) {
+                        Label("Save to Files / Share", systemImage: "square.and.arrow.up")
+                    }
+                    Button(role: .destructive) {
+                        player.deleteDownload(track)
                     } label: {
-                        Label("Add to Queue", systemImage: "text.badge.plus")
+                        Label("Delete Download", systemImage: "trash")
                     }
+                } else if player.downloadingIDs.contains(track.id) {
+                    let pct = Int((player.downloadProgress[track.id] ?? 0) * 100)
+                    Text("កំពុងទាញយក \(pct)%...")
+                } else {
                     Button {
-                        player.toggleFavorite(track)
+                        player.downloadTrack(track)
                     } label: {
-                        Label(player.isFavorite(track) ? "Remove Favorite" : "Favorite", systemImage: player.isFavorite(track) ? "heart.slash" : "heart")
+                        Label("Download Offline", systemImage: "arrow.down.circle")
                     }
-                    if let localURL = player.localFileURL(for: track) {
-                        ShareLink(item: localURL) {
-                            Label("Save to Files / Share", systemImage: "square.and.arrow.up")
-                        }
-                        Button(role: .destructive) {
-                            player.deleteDownload(track)
-                        } label: {
-                            Label("Delete Download", systemImage: "trash")
-                        }
-                    } else if player.downloadingIDs.contains(track.id) {
-                        let pct = Int((player.downloadProgress[track.id] ?? 0) * 100)
-                        Text("កំពុងទាញយក \(pct)%...")
-                    } else {
-                        Button {
-                            player.downloadTrack(track)
-                        } label: {
-                            Label("Download Offline", systemImage: "arrow.down.circle")
-                        }
-                    }
+                }
             } label: {
                 Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
                     .foregroundColor(AppTheme.textSecondary)
-                    .padding(8)
-                    .contentShape(Rectangle())
+                    .frame(width: 30, height: 34)
+                    .background(Color.white.opacity(0.06))
+                    .clipShape(Circle())
             }
         }
         .padding(10)
-        .background(isCurrent ? AppTheme.bgCard : AppTheme.bgSecondary.opacity(0.8))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(isCurrent ? AppTheme.neonCyan.opacity(0.5) : Color.clear, lineWidth: 1)
-        )
+        .glassCard(cornerRadius: 16, isHighlighted: isCurrent)
     }
 }

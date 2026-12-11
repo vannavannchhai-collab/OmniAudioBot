@@ -10,10 +10,10 @@ struct BotSearchView: View {
             ZStack {
                 AppBackgroundView()
 
-                ScrollView {
+                ScrollView(showsIndicators: false) {
                     VStack(spacing: 16) {
-                        headerBanner
-                        smartInputCard
+                        heroHeader
+                        smartSearchDock
                         commandQuickBar
                         platformChips
 
@@ -29,56 +29,77 @@ struct BotSearchView: View {
                             quickTipsCard
                         }
 
-                        Spacer(minLength: player.currentTrack == nil ? 30 : 100)
+                        Spacer(minLength: player.currentTrack == nil ? 96 : 168)
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, 8)
+                    .padding(.top, 10)
                 }
             }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    HStack(spacing: 8) {
-                        Image("AppLogo")
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 24, height: 24)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        Text("OmniAudio Bot")
-                            .font(.headline.weight(.bold))
-                            .foregroundColor(.white)
-                    }
-                }
-            }
+            .navigationBarHidden(true)
         }
     }
 
-    private var headerBanner: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("ចាក់ Audio ពីគ្រប់ Platform")
-                .font(.title3.weight(.bold))
-                .foregroundColor(.white)
-                .minimumScaleFactor(0.85)
-                .lineLimit(1)
+    private var heroHeader: some View {
+        HStack(spacing: 12) {
+            Image("AppLogo")
+                .resizable()
+                .scaledToFill()
+                .frame(width: 40, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(AppTheme.borderGradient, lineWidth: 1)
+                )
+                .shadow(color: AppTheme.neonCyan.opacity(0.3), radius: 8)
 
-            Text(botVM.botStatusMessage)
-                .font(.caption)
-                .foregroundColor(AppTheme.textSecondary)
-                .lineLimit(2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("OmniAudio Bot")
+                    .font(.title3.weight(.bold))
+                    .foregroundColor(.white)
+
+                Text(botVM.botStatusMessage)
+                    .font(.caption2)
+                    .foregroundColor(AppTheme.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Button {
+                player.isAutoplayEnabled.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "infinity")
+                        .font(.caption2.weight(.bold))
+                    Text(player.isAutoplayEnabled ? "Auto" : "Off")
+                        .font(.caption2.weight(.bold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(player.isAutoplayEnabled ? AppTheme.neonCyan.opacity(0.22) : Color.white.opacity(0.08))
+                .foregroundColor(player.isAutoplayEnabled ? AppTheme.neonCyan : AppTheme.textSecondary)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(player.isAutoplayEnabled ? AppTheme.neonCyan.opacity(0.5) : Color.white.opacity(0.1), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
     }
 
-    private var smartInputCard: some View {
-        VStack(spacing: 10) {
+    private var smartSearchDock: some View {
+        VStack(spacing: 12) {
             HStack(spacing: 10) {
                 Image(systemName: botVM.isCommandInput ? "terminal.fill" : (botVM.isQueryURL ? "link.circle.fill" : "magnifyingglass"))
-                    .font(.title3)
+                    .font(.headline)
                     .foregroundStyle(AppTheme.primaryGradient)
 
-                TextField("ចំណងជើង, លីង ឬ /command...", text: $botVM.queryText)
+                TextField("ស្វែងរកចំណងជើង, Paste លីង ឬ /command...", text: $botVM.queryText)
                     .focused($isInputFocused)
                     .foregroundColor(.white)
+                    .font(.subheadline)
                     .submitLabel(.search)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -95,12 +116,13 @@ struct BotSearchView: View {
                     }
                 }
             }
-            .padding(12)
-            .background(AppTheme.bgSecondary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(Color.black.opacity(0.32))
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(isInputFocused ? AppTheme.neonCyan.opacity(0.7) : Color.white.opacity(0.08), lineWidth: 1)
+                    .stroke(isInputFocused ? AnyShapeStyle(AppTheme.primaryGradient) : AnyShapeStyle(Color.white.opacity(0.12)), lineWidth: 1)
             )
 
             HStack(spacing: 10) {
@@ -112,29 +134,38 @@ struct BotSearchView: View {
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 11)
-                        .background(AppTheme.bgCard)
+                        .background(Color.white.opacity(0.1))
                         .foregroundColor(.white)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.white.opacity(0.12), lineWidth: 0.8)
+                        )
                 }
+                .buttonStyle(.plain)
 
                 Button {
                     isInputFocused = false
                     Task { await botVM.resolveInput(autoPlayFirst: botVM.isQueryURL) }
                 } label: {
-                    Label(botVM.isCommandInput ? "Run Command" : (botVM.isQueryURL ? "Play Link" : "Search"), systemImage: botVM.isCommandInput ? "terminal" : "play.fill")
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .background(AppTheme.primaryGradient)
-                        .foregroundColor(.black)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    Label(
+                        botVM.isCommandInput ? "Run" : (botVM.isQueryURL ? "Play Link" : "Search"),
+                        systemImage: botVM.isCommandInput ? "terminal" : (botVM.isQueryURL ? "play.fill" : "magnifyingglass")
+                    )
+                    .font(.subheadline.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(AppTheme.primaryGradient)
+                    .foregroundColor(.black)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .shadow(color: AppTheme.neonCyan.opacity(0.35), radius: 8, y: 4)
                 }
+                .buttonStyle(.plain)
                 .disabled(botVM.queryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || botVM.isLoading)
             }
         }
-        .padding(12)
-        .background(AppTheme.bgCard.opacity(0.65))
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .padding(14)
+        .glassCard(cornerRadius: 20, isHighlighted: isInputFocused)
     }
 
     private var commandQuickBar: some View {
@@ -152,16 +183,18 @@ struct BotSearchView: View {
                     } label: {
                         Text(hint.command)
                             .font(.caption.monospaced().weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(AppTheme.bgCard)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(.ultraThinMaterial)
+                            .background(AppTheme.bgCard.opacity(0.5))
                             .foregroundColor(AppTheme.neonCyan)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .clipShape(Capsule())
                             .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(AppTheme.neonCyan.opacity(0.25), lineWidth: 1)
+                                Capsule()
+                                    .stroke(AppTheme.neonCyan.opacity(0.28), lineWidth: 0.8)
                             )
                     }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -172,8 +205,11 @@ struct BotSearchView: View {
             HStack(spacing: 8) {
                 ForEach(AudioPlatform.allCases) { platform in
                     let isSelected = botVM.selectedPlatform == platform
+                    let accent = Color(hex: platform.accentHex)
                     Button {
-                        botVM.selectedPlatform = platform
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            botVM.selectedPlatform = platform
+                        }
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: platform.iconName)
@@ -181,16 +217,17 @@ struct BotSearchView: View {
                             Text(platform.rawValue)
                                 .font(.caption.weight(.semibold))
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 13)
                         .padding(.vertical, 8)
-                        .background(isSelected ? Color(hex: platform.accentHex).opacity(0.22) : AppTheme.bgSecondary)
-                        .foregroundColor(isSelected ? Color(hex: platform.accentHex) : AppTheme.textSecondary)
+                        .background(isSelected ? accent.opacity(0.25) : Color.white.opacity(0.07))
+                        .foregroundColor(isSelected ? accent : AppTheme.textSecondary)
                         .clipShape(Capsule())
                         .overlay(
                             Capsule()
-                                .stroke(isSelected ? Color(hex: platform.accentHex) : Color.white.opacity(0.06), lineWidth: 1)
+                                .stroke(isSelected ? accent.opacity(0.8) : Color.white.opacity(0.08), lineWidth: 1)
                         )
                     }
+                    .buttonStyle(.plain)
                 }
             }
         }
@@ -200,14 +237,13 @@ struct BotSearchView: View {
         HStack(spacing: 12) {
             ProgressView()
                 .tint(AppTheme.neonCyan)
-            Text("Bot កំពុងទាញយក Audio stream...")
-                .font(.subheadline)
+            Text("Bot កំពុងស្វែងរក និងរៀបចំ Audio...")
+                .font(.subheadline.weight(.medium))
                 .foregroundColor(.white)
             Spacer()
         }
         .padding(16)
-        .background(AppTheme.bgCard)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .glassCard(cornerRadius: 16, isHighlighted: true)
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -219,16 +255,37 @@ struct BotSearchView: View {
                 .foregroundColor(.white)
             Spacer()
         }
-        .padding(12)
-        .background(Color.orange.opacity(0.15))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(14)
+        .background(Color.orange.opacity(0.18))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+        )
     }
 
     private var resultsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("លទ្ធផល (\(botVM.results.count)\(botVM.hasMoreResults ? "+" : ""))")
-                .font(.subheadline.weight(.bold))
-                .foregroundColor(AppTheme.textSecondary)
+            HStack {
+                Text("លទ្ធផល (\(botVM.results.count)\(botVM.hasMoreResults ? "+" : ""))")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(.white.opacity(0.9))
+                Spacer()
+                if let first = botVM.results.first {
+                    Button {
+                        player.play(track: first, inList: botVM.results)
+                    } label: {
+                        Label("Play All", systemImage: "play.fill")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(AppTheme.neonCyan.opacity(0.2))
+                            .foregroundColor(AppTheme.neonCyan)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
 
             LazyVStack(spacing: 10) {
                 ForEach(botVM.results) { track in
@@ -259,18 +316,17 @@ struct BotSearchView: View {
 
     private var quickTipsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Bot Commands & Platforms", systemImage: "bolt.fill")
+            Label("Quick Guide", systemImage: "sparkles")
                 .font(.subheadline.weight(.bold))
                 .foregroundColor(AppTheme.neonCyan)
 
-            Text("• Commands: /play, /search, /queue, /pause, /resume, /next, /prev, /fav, /sleep 30, /help\n• Platforms: YouTube, TikTok, Facebook, Instagram, SoundCloud, Direct MP3/M4A Links")
+            Text("• វាយចំណងជើងបទ ឬ Paste លីងពី YouTube, TikTok, SoundCloud, Facebook, Instagram\n• ចុច ... លើបទណាមួយដើម្បី Download ស្តាប់ Offline ឬរក្សាទុកចូល Files\n• បើក Autoplay ♾️ ដើម្បីចាក់បន្តគ្មានដែនកំណត់")
                 .font(.caption)
                 .foregroundColor(AppTheme.textSecondary)
-                .lineSpacing(4)
+                .lineSpacing(5)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(AppTheme.bgSecondary)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(16)
+        .glassCard(cornerRadius: 18)
     }
 }

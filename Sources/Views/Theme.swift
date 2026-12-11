@@ -1,16 +1,23 @@
 import SwiftUI
 
 enum AppTheme {
-    static let bgPrimary = Color(hex: "090B10")
-    static let bgSecondary = Color(hex: "121622")
-    static let bgCard = Color(hex: "181D2D")
+    static let bgPrimary = Color(hex: "07090F")
+    static let bgSecondary = Color(hex: "101522")
+    static let bgCard = Color(hex: "161C2E")
     static let neonCyan = Color(hex: "00E5FF")
     static let neonViolet = Color(hex: "7C4DFF")
+    static let neonPink = Color(hex: "FF3B8B")
     static let textPrimary = Color.white
-    static let textSecondary = Color(hex: "9CA3AF")
+    static let textSecondary = Color(hex: "A8B3C7")
 
     static let primaryGradient = LinearGradient(
         colors: [neonCyan, neonViolet],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    static let borderGradient = LinearGradient(
+        colors: [Color.white.opacity(0.24), Color.white.opacity(0.05)],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
@@ -32,9 +39,37 @@ extension Color {
     }
 }
 
+struct GlassCardModifier: ViewModifier {
+    var cornerRadius: CGFloat = 18
+    var isHighlighted: Bool = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial)
+            .background(isHighlighted ? AppTheme.bgCard.opacity(0.65) : AppTheme.bgSecondary.opacity(0.55))
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(
+                        isHighlighted
+                        ? AnyShapeStyle(AppTheme.primaryGradient)
+                        : AnyShapeStyle(AppTheme.borderGradient),
+                        lineWidth: isHighlighted ? 1.2 : 0.8
+                    )
+            )
+            .shadow(color: isHighlighted ? AppTheme.neonCyan.opacity(0.18) : Color.black.opacity(0.25), radius: 12, y: 6)
+    }
+}
+
+extension View {
+    func glassCard(cornerRadius: CGFloat = 18, isHighlighted: Bool = false) -> some View {
+        modifier(GlassCardModifier(cornerRadius: cornerRadius, isHighlighted: isHighlighted))
+    }
+}
+
 struct EqualizerBarsView: View {
     let isAnimating: Bool
-    @State private var heights: [CGFloat] = [0.3, 0.7, 0.5, 0.9, 0.4]
+    @State private var heights: [CGFloat] = [0.35, 0.75, 0.5, 0.9, 0.4]
 
     var body: some View {
         HStack(spacing: 3) {
@@ -53,37 +88,52 @@ struct EqualizerBarsView: View {
         .frame(height: 20)
         .onAppear {
             if isAnimating {
-                heights = [0.85, 0.4, 0.95, 0.55, 0.8]
+                heights = [0.9, 0.42, 0.96, 0.55, 0.82]
             }
         }
     }
 }
 
-
 struct AppBackgroundView: View {
     var body: some View {
-        Image("AppBackground")
-            .resizable()
-            .aspectRatio(contentMode: .fill)
-            .frame(
-                minWidth: 0,
-                maxWidth: .infinity,
-                minHeight: 0,
-                maxHeight: .infinity,
-                alignment: .leading
-            )
-            .overlay(
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(0.48),
-                        Color(hex: "090B10").opacity(0.66),
-                        Color(hex: "090B10").opacity(0.84)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
+        ZStack {
+            Image("AppBackground")
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(
+                    minWidth: 0,
+                    maxWidth: .infinity,
+                    minHeight: 0,
+                    maxHeight: .infinity,
+                    alignment: .leading
                 )
+                .overlay(
+                    LinearGradient(
+                        colors: [
+                            Color.black.opacity(0.45),
+                            Color(hex: "07090F").opacity(0.65),
+                            Color(hex: "07090F").opacity(0.88)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .clipped()
+
+            RadialGradient(
+                colors: [AppTheme.neonCyan.opacity(0.14), Color.clear],
+                center: .topTrailing,
+                startRadius: 20,
+                endRadius: 340
             )
-            .clipped()
-            .ignoresSafeArea(.all)
+
+            RadialGradient(
+                colors: [AppTheme.neonViolet.opacity(0.16), Color.clear],
+                center: .bottomLeading,
+                startRadius: 20,
+                endRadius: 380
+            )
+        }
+        .ignoresSafeArea(.all)
     }
 }
